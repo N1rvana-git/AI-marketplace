@@ -1,23 +1,41 @@
-# 闲小宝 · 智能二手交易平台
+<div align="center">
 
-> 一个以 AI Agent 为核心体验、以 FastAPI 为支撑的二手交易平台后端。
+# 闲小宝 · 智能二手交易平台（后端）
 
-<p>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
-  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.109%2B-009688?logo=fastapi&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-276-4C1?logo=pytest&logoColor=white">
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
-</p>
+**一个把 AI 导购、混合检索与人工审批闭环落到实处的 FastAPI 后端。**
 
-这是一个**个人工程实践项目**：把「会对话的导购」和「能正确扣库存的交易后端」放进同一个可运行、
-可测试、可部署的代码库里，用来验证自己对异步后端、Agent 编排和并发正确性的理解。
+FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（可选）· SSE
 
-它不是商业产品，也没有支付、风控、多租户与合规能力；README 里写到的能力，都能在仓库中找到实现与
-对应测试。如果它对你有一点参考价值，欢迎直接读代码。
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.109%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%20async-D71F00?logo=sqlalchemy&logoColor=white)](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
+[![Tests](https://img.shields.io/badge/tests-276-4C1?logo=pytest&logoColor=white)](tests/)
+[![Bandit](https://img.shields.io/badge/bandit-0%20medium%2Fhigh-2E8B57)](.github/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+[功能](#功能) · [架构](#架构速览) · [快速开始](#快速开始) · [质量与安全](#质量与安全) · [API](#api-一览) · [已知限制](#已知限制)
+
+</div>
 
 ---
 
-## 1. 当前状态
+## 关于这个项目
+
+「闲小宝」是一个个人实践项目：把二手交易里常见的**发布 / 检索 / 收藏 / 下单**流程，和
+**AI 导购 + 高风险订单人工审批**串成一个完整闭环。本仓库是它的后端，配套前端仓库为
+[**N1rvana-git/secondhand-ai-marketplace**](https://github.com/N1rvana-git/secondhand-ai-marketplace)。
+
+我尽量用接近生产环境的方式要求它——异步全链路、原子库存扣减、幂等键、SSE 断线续传、
+服务端 Token 吊销、审批事务栅栏、迁移可上可下、CI 安全扫描——但它本质上仍是学习过程中的作品，
+**尚未在真实生产环境长期运行**，也存在下面[已知限制](#已知限制)中列出的不足。
+把它开源出来，主要是记录过程、接受指正，也希望能给同样在学 FastAPI + React 的朋友一点参考。
+
+> 接口与文档以中文为主；代码注释中英混排。
+
+---
+
+## 当前状态
 
 | 项目 | 实测结果 |
 | --- | --- |
@@ -25,50 +43,29 @@
 | 行覆盖率 | **83.85%**（CI 门禁 ≥ 80%） |
 | 静态检查 | ruff lint / ruff format / mypy 全部通过 |
 | 安全扫描 | `bandit -r src/app -ll`：**0** 中高危（4 条 LOW 为误报/刻意实现） |
-| 数据库迁移 | SQLite 上 `alembic upgrade head` / `downgrade base` 双向通过；PostgreSQL 迁移在 CI 中验证 |
-| CI | 代码质量、迁移、安全扫描、PostgreSQL + Redis 集成四个 job（见 `.github/workflows/ci.yml`） |
+| 数据库迁移 | SQLite 上 `upgrade head` / `downgrade base` 双向通过；PostgreSQL 在 CI 中验证 |
+| CI | 质量、迁移、安全扫描、PostgreSQL + Redis 集成四个 job（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)） |
 
 > 数字为本机（Windows + Python 3.11）实测，随提交可能变化；以 CI 输出为准。
 
 ---
 
-## 2. 它解决什么问题
+## 功能
 
-闲小宝不是「给 CRUD 接口套一个聊天框」，而是尝试让 Agent 真正参与交易流程：
-
-- 用户说「两千左右想买一台打 CS2 的显示器」，Agent 会把口语拆成
-  `query + category + max_price`，用**混合检索（语义 + 关键词 + RRF）**查真实在售库存，
-  而不是编造商品；
-- 用户问「退换货怎么规定的」，Agent 路由到**规则检索**，只挂载知识库工具，
-  不会误触发下单；
-- 用户要下单时，Agent 先确认地址再调用 `create_order`；金额超过阈值自动进入
-  **HITL 人工审批**，审批通过后才真正扣库存，重复请求保持幂等；
-- 检索为空或参数不合法时，Agent 会收到结构化的 **Reflection Hint**，自行放宽预算或修正参数，
-  最多重试一次，而不是直接回答「没找到」；
-- 长对话会把早期信息压缩成 `BuyerMemory`（预算、类目、地址、拒绝过的商品），
-  换话题后仍然记得关键约束。
-
-平台层负责保证这些行为不是演示脚本：库存扣减是原子 SQL、写接口有幂等键、SSE 支持断线续传、
-Redis 不可用时降级到进程内实现、数据库迁移可上可下、CI 有覆盖率与安全门禁。
-
----
-
-## 3. 核心能力
-
-### 3.1 Agent 智能层
+### Agent 智能层
 
 | 能力 | 实现位置 / 说明 |
 | --- | --- |
-| 意图分流 | `src/app/modules/chat/intent.py`：规则化识别 `chitchat / policy_qa / shopping_search / order_action`，按意图裁剪工具集，规则咨询不会挂 `create_order` |
-| 混合检索 | `src/app/modules/items/repository.py` + `src/app/shared/hybrid_rrf.py`：pgvector 语义 Top-K 与关键词/结构化 Top-K 用 RRF（k=60）融合，结果标注 `semantic / lexical / hybrid` |
+| 意图分流 | [intent.py](src/app/modules/chat/intent.py)：规则化识别 `chitchat / policy_qa / shopping_search / order_action`，按意图裁剪工具集，规则咨询不会挂 `create_order` |
+| 混合检索 | [items/repository.py](src/app/modules/items/repository.py) + [hybrid_rrf.py](src/app/shared/hybrid_rrf.py)：pgvector 语义 Top-K 与关键词/结构化 Top-K 用 RRF（k=60）融合，结果标注 `semantic / lexical / hybrid` |
 | 查询改写 | `search_items` 支持 `query / keyword / category / min_price / max_price / sort_by`，把口语拆成结构化条件 |
 | 自愈反思 | 空结果/参数错误注入 `reflection_hint`（放宽价格、上位词、修正字段），最多重试 1 次 |
 | 短期记忆 | 早期消息压缩为 `BuyerMemory`，写入 System Prompt 的固定槽位，保持前缀稳定 |
 | 双运行时 | Native 工具循环 + 可选 LangGraph 状态机；两者共用同一套 SSE 契约、工具与 HITL 审批表 |
 | 人工审批 | 高额订单挂起；审批通过后由审批服务在**一个事务内**完成下单与状态收口，避免重复扣库存 |
-| 离线评测 | `src/app/modules/chat/eval_harness.py` 提供 Golden Cases、指标计算与 CLI，可本地复跑 |
+| 离线评测 | [eval_harness.py](src/app/modules/chat/eval_harness.py) 提供 Golden Cases、指标计算与 CLI，可本地复跑 |
 
-### 3.2 交易与平台后端
+### 交易与平台后端
 
 - 注册、登录、JWT 认证、角色管理；登出可在服务端**立即吊销**全部历史 token；
 - 商品发布、查询、更新、删除、标签、收藏；
@@ -78,7 +75,7 @@ Redis 不可用时降级到进程内实现、数据库迁移可上可下、CI �
 - 飞书 Webhook、账号绑定、事件去重与消息通知；
 - 健康检查、结构化日志、请求追踪、限流、优雅停机。
 
-### 3.3 工程化与安全
+### 工程化与安全
 
 - **架构边界**：service 层不依赖 FastAPI，HTTP 层只做参数校验与 SSE 包装；
 - **异步全链路**：SQLAlchemy 2.0 async、httpx、redis asyncio，工具内部不阻塞事件循环；
@@ -95,7 +92,7 @@ Redis 不可用时降级到进程内实现、数据库迁移可上可下、CI �
 
 ---
 
-## 4. 架构速览
+## 架构速览
 
 ```text
 HTTP / SSE
@@ -133,22 +130,22 @@ SSE 会先发送 `intent`，再发送 `token / tool_start / tool_end / interrupt
 
 ---
 
-## 5. 技术栈
+## 技术栈
 
-- Python 3.11+、FastAPI、Pydantic 2
-- SQLAlchemy 2.0（async）、Alembic
-- SQLite（本地开发/测试）或 PostgreSQL + pgvector（完整环境）
-- Redis（限流、幂等、SSE 缓冲、任务队列；可选，可降级）
-- OpenAI 兼容 LLM 网关（DeepSeek / GLM 等）
-- 智谱 `embedding-2`（1024 维；无 key 时退化为关键词检索）
-- LangGraph（可选运行时）、psycopg3 checkpointer
-- pytest、Ruff、Mypy、Bandit、pip-audit、Locust
+| 分类 | 选型 | 说明 |
+| --- | --- | --- |
+| 语言/框架 | Python 3.11+、FastAPI、Pydantic 2 | 应用工厂 + 生命周期管理，配置启动即校验 |
+| 数据层 | SQLAlchemy 2.0（async）、Alembic | SQLite 本地，PostgreSQL + pgvector 完整环境 |
+| 缓存/队列 | Redis（可选） | 限流、幂等、SSE 缓冲、任务队列；不可用时降级 |
+| AI | OpenAI 兼容 LLM 网关、智谱 `embedding-2` | 无 key 时对话/语义检索自动降级 |
+| Agent | Native 工具循环、LangGraph（可选） | 共用同一套 SSE / 工具 / 审批契约 |
+| 质量 | pytest、Ruff、Mypy、Bandit、pip-audit、Locust | 覆盖率与安全门禁在 CI 中强制执行 |
 
 ---
 
-## 6. 快速开始
+## 快速开始
 
-### 6.1 安装
+### 1. 安装依赖
 
 ```bash
 python -m venv .venv
@@ -168,10 +165,10 @@ pip install -r requirements-ai.txt          # 视觉模型 / 浏览器能力
 pip install -r requirements-langgraph.txt   # LangGraph 运行时 + PG checkpointer
 ```
 
-### 6.2 配置
+### 2. 配置环境变量
 
 ```bash
-cp .env.example .env
+cp .env.example .env      # Windows: Copy-Item .env.example .env
 ```
 
 至少设置一个随机 `SECRET_KEY`：
@@ -205,7 +202,7 @@ EMBEDDING_ENABLED=true
 没有 LLM key 时，非 AI 接口与全部测试仍可运行；没有 embedding key 时设置
 `EMBEDDING_ENABLED=false`，检索自动退化为关键词匹配。请勿提交 `.env` 或真实密钥。
 
-### 6.3 迁移并启动
+### 3. 迁移并启动
 
 ```bash
 alembic upgrade head
@@ -216,7 +213,19 @@ uvicorn src.main:app --reload
 - 存活检查：<http://127.0.0.1:8000/health/live>
 - 就绪检查：<http://127.0.0.1:8000/health/ready>
 
-### 6.4 Docker Compose
+### 4. 启动配套前端
+
+```bash
+git clone https://github.com/N1rvana-git/secondhand-ai-marketplace.git
+cd secondhand-ai-marketplace
+npm install
+cp .env.example .env     # VITE_API_BASE_URL=http://localhost:8000
+npm run dev
+```
+
+前端默认运行在 <http://localhost:5173>。
+
+### 5. Docker Compose（可选）
 
 ```bash
 docker compose up -d --build
@@ -227,7 +236,7 @@ Compose 包含 PostgreSQL、Redis、迁移服务、API 与 worker。生产环境
 
 ---
 
-## 7. 质量与安全门禁
+## 质量与安全
 
 ```bash
 pytest                       # 276 项
@@ -258,12 +267,12 @@ CI 中的四个 job：
 | security | `bandit -r src/app -ll` + `pip-audit`（生产依赖可操作项门禁，报告作为 artifact） |
 | integration-postgres | `pgvector/pgvector:pg16` + `redis:7-alpine`，`alembic upgrade head` 后跑 LangGraph / chaos / security 测试 |
 
-仓库还附带 `.github/PULL_REQUEST_TEMPLATE.md`，按 Tier 1/2/3 标注风险等级，要求并发幂等、
-IDOR/PII、迁移回滚与测试反作弊（`git diff -- tests/`）逐项确认。
+仓库还附带 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)，按 Tier 1/2/3 标注风险等级，
+要求并发幂等、IDOR/PII、迁移回滚与测试反作弊（`git diff -- tests/`）逐项确认。
 
 ---
 
-## 8. API 一览
+## API 一览
 
 ```text
 POST /token                       登录
@@ -298,7 +307,7 @@ GET  /health/ready                就绪
 
 ---
 
-## 9. 项目结构
+## 项目结构
 
 ```text
 .
@@ -335,7 +344,7 @@ GET  /health/ready                就绪
 
 ---
 
-## 10. 已知限制
+## 已知限制
 
 - 这是个人项目，未经过真实业务流量与安全审计；不要直接用于生产交易；
 - AI 能力依赖外部 LLM / embedding 服务，结果具有不确定性，工具调用做了白名单与校验但不保证零幻觉；
@@ -346,19 +355,45 @@ GET  /health/ready                就绪
 
 ---
 
-## 11. 参考与致谢
+## Roadmap
 
-项目的分层方式、依赖注入与测试组织参考了以下公开资料与 GitHub 项目（仅作为学习参考，代码为独立实现）：
-
-- [FastAPI](https://github.com/fastapi/fastapi) 与官方文档
-- [fastapi-best-practices](https://github.com/zhanymkanov/fastapi-best-practices)（项目结构与约定）
-- [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template)（工程化脚手架思路）
-- [SQLAlchemy 2.0 async](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)（事务与连接池）
-- [pgvector](https://github.com/pgvector/pgvector)（向量检索）
-- [LangGraph](https://github.com/langchain-ai/langgraph)（可选状态机运行时）
+- [ ] 为 SSE / 工具调用补充端到端契约测试（前端 Playwright 已覆盖部分场景）
+- [ ] 用 PostgreSQL 跑通完整测试矩阵，减少 SQLite 与线上差异
+- [ ] 为 Agent 评测补充更多 Golden Cases 与回归基线
+- [ ] 可观测性：补充 OpenTelemetry trace 与关键路径指标
+- [ ] 依赖收敛与可选 extras 的供应链审计
 
 ---
 
-## 12. License
+## 贡献
 
-MIT（见 `pyproject.toml`）。代码可自由参考，但不提供任何形式的可用性担保。
+这是一个个人项目，非常欢迎 Issue 与 Pull Request，尤其是 bug 报告、并发正确性与可访问性建议。
+维护精力有限，回复可能不够及时，请见谅。
+
+提交前建议至少跑通：
+
+```bash
+ruff check src/app tests
+ruff format --check src/app tests
+mypy
+pytest
+```
+
+数据库结构变更请通过 Alembic migration 提交；涉及鉴权、订单、审批、中间件或迁移的改动，
+请按 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) 标注风险等级。
+
+---
+
+## License
+
+本项目使用 [MIT License](LICENSE) 开源。
+
+## 致谢
+
+- [FastAPI](https://fastapi.tiangolo.com/)、[SQLAlchemy](https://www.sqlalchemy.org/)、[Pydantic](https://docs.pydantic.dev/)
+- [pgvector](https://github.com/pgvector/pgvector)、[Redis](https://redis.io/)、[LangGraph](https://github.com/langchain-ai/langgraph)
+- 前端与交互体验来自 [N1rvana-git/secondhand-ai-marketplace](https://github.com/N1rvana-git/secondhand-ai-marketplace)
+- 项目结构与工程约定参考了 [fastapi-best-practices](https://github.com/zhanymkanov/fastapi-best-practices)、
+  [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) 等公开项目
+
+如果这个项目对你有帮助，欢迎点个 Star；也欢迎指出问题，我会尽量修正。
