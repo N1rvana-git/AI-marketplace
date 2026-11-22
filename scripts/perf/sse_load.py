@@ -7,8 +7,13 @@ stream; this harness starts every request from a common barrier and records:
 * time-to-first-token (TTFT) and total stream duration;
 * the observed maximum number of simultaneously open streams.
 
-    $env:PERF_TOKENS=".perf/<run>/tokens.json"
+Workflow (seed once, then run as many times as needed):
+
+    python scripts/perf/seed_loadtest.py --buyers 60 --stock 5
     python scripts/perf/sse_load.py --streams 50
+
+The token file stores the URL it was seeded for; override it when the API runs
+elsewhere (``--base-url http://127.0.0.1:8124``) or when no seed file exists yet.
 """
 
 from __future__ import annotations
@@ -19,15 +24,17 @@ import json
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
+from _common import load_tokens, preflight, resolve_base_url
 
 
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, int(round((pct / 100) * len(ordered) + 0.5)) - 1))
+    index = min(len(ordered) - 1, max(0, round((pct / 100) * len(ordered) + 0.5) - 1))
     return ordered[index]
 
 
@@ -42,6 +49,22 @@ def _max_concurrency(intervals: list[tuple[float, float]]) -> int:
         running += delta
         peak = max(peak, running)
     return peak
+
+
+def _error_code(body: bytes) -> str | None:
+    """Extract ``error.code`` from the API error envelope (never raises)."""
+
+    try:
+        payload = json.loads(body.decode("utf-8", "replace") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        return str(code) if code else None
+    return None
 
 
 async def _stream(
@@ -64,6 +87,8 @@ async def _stream(
     first_token: float | None = None
     tokens = 0
     error: str | None = None
+    error_code: str | None = None
+    trace_id: str | None = None
     status = 0
     try:
         async with client.stream(
@@ -74,19 +99,46 @@ async def _stream(
             timeout=httpx.Timeout(60.0, connect=10.0),
         ) as response:
             status = response.status_code
+            trace_id = response.headers.get("x-trace-id")
             if status != 200:
-                error = f"HTTP {status}"
+                # The body carries the structured error envelope
+                # (``error.code``/``error.trace_id``); read it before closing.
+                body = await response.aread()
+                error_code = _error_code(body)
+                error = f"HTTP {status}" + (f" {error_code}" if error_code else "")
             else:
+                current_event = ""
                 async for line in response.aiter_lines():
-                    if line.startswith("event: token"):
-                        tokens += 1
-                        if first_token is None:
-                            first_token = time.perf_counter() - started
-                    elif line.startswith("event: error"):
-                        error = "event:error"
-                    elif line.startswith("event: done"):
-                        break
-    except Exception as exc:  # noqa: BLE001 - recorded as a failed stream
+                    if line.startswith("event: "):
+                        current_event = line[7:].strip()
+                        if current_event == "error":
+                            error = "event:error"
+                        elif current_event == "token":
+                            tokens += 1
+                            if first_token is None:
+                                first_token = time.perf_counter() - started
+                        elif current_event == "done":
+                            break
+                    elif line.startswith("data: ") and current_event == "error":
+                        try:
+                            payload = json.loads(line[6:])
+                        except ValueError:
+                            payload = {}
+                        if isinstance(payload, dict):
+                            code = payload.get("code") or (
+                                payload.get("error", {}).get("code")
+                                if isinstance(payload.get("error"), dict)
+                                else None
+                            )
+                            if code:
+                                error_code = str(code)
+                                error = f"event:error {error_code}"
+                            trace_id = trace_id or (
+                                str(payload.get("trace_id"))
+                                if payload.get("trace_id")
+                                else None
+                            )
+    except Exception as exc:  # recorded as a failed stream
         error = f"{type(exc).__name__}: {exc}"
     finished = time.perf_counter()
     results.append(
@@ -97,33 +149,40 @@ async def _stream(
             "ttft": first_token if first_token is not None else 0.0,
             "duration": finished - started,
             "error": error,
+            "error_code": error_code,
+            "trace_id": trace_id,
             "started": started,
             "finished": finished,
         }
     )
 
 
-async def run(streams: int, tokens_path: Path, output: Path | None) -> dict[str, object]:
-    data = json.loads(tokens_path.read_text(encoding="utf-8"))
-    base_url = str(data["base_url"])
+async def run(
+    streams: int,
+    data: dict[str, Any],
+    base_url: str,
+    output: Path | None,
+) -> dict[str, object]:
     buyers = list(data["buyers"])[:streams]
     if len(buyers) < streams:
-        raise SystemExit(f"need {streams} buyer tokens, found {len(buyers)}")
+        raise SystemExit(
+            f"need {streams} buyer tokens, found {len(buyers)}; "
+            "re-seed with a larger --buyers value"
+        )
 
     run_id = str(data["run_id"])
-    barrier = asyncio.Event()
-    results: list[dict[str, object]] = []
     limits = httpx.Limits(max_connections=streams + 10, max_keepalive_connections=streams)
     # trust_env=False: Windows registry proxy settings must not intercept a
     # localhost load test (it would add seconds of latency or return 502).
     async with httpx.AsyncClient(limits=limits, timeout=120.0, trust_env=False) as client:
+        # Fail with an actionable message (wrong port / stale token / API down)
+        # before opening hundreds of streams and printing a wall of tracebacks.
+        await preflight(client, base_url, buyers[0])
         # Warm the pool first: opening dozens of loopback connections on Windows
         # costs ~20ms each, which is unrelated to SSE handling.
-        await asyncio.gather(
-            *[
-                client.get(f"{base_url}/health/live") for _ in range(streams)
-            ]
-        )
+        await asyncio.gather(*[client.get(f"{base_url}/health/live") for _ in range(streams)])
+        barrier = asyncio.Event()
+        results: list[dict[str, object]] = []
         tasks = [
             asyncio.create_task(
                 _stream(
@@ -145,15 +204,41 @@ async def run(streams: int, tokens_path: Path, output: Path | None) -> dict[str,
         wall_end = time.perf_counter()
 
     ok = [item for item in results if item["error"] is None and int(item["status"]) == 200]
+    failed = [
+        item
+        for item in results
+        if item["error"] is not None or int(item["status"]) != 200
+    ]
     ttfts = [float(item["ttft"]) for item in ok if float(item["ttft"]) > 0]
     durations = [float(item["duration"]) for item in ok]
     intervals = [(float(item["started"]), float(item["finished"])) for item in results]
+
+    error_counts: dict[str, int] = {}
+    for item in failed:
+        key = str(item["error"] or f"HTTP {item['status']}")
+        if item.get("error_code"):
+            key = f"{key} [{item['error_code']}]"
+        error_counts[key] = error_counts.get(key, 0) + 1
+    failure_samples = [
+        {
+            "index": item["index"],
+            "status": item["status"],
+            "error": item["error"],
+            "error_code": item.get("error_code"),
+            "trace_id": item.get("trace_id"),
+        }
+        for item in failed[:3]
+    ]
+
     summary = {
         "run_id": run_id,
+        "base_url": base_url,
         "streams_requested": streams,
         "streams_ok": len(ok),
-        "streams_failed": len(results) - len(ok),
-        "errors": sorted({str(item["error"]) for item in results if item["error"]}),
+        "streams_failed": len(failed),
+        "error_counts": error_counts,
+        "failure_samples": failure_samples,
+        "errors": sorted({str(item["error"]) for item in failed}),
         "tokens_total": sum(int(item["tokens"]) for item in ok),
         "ttft_ms": {
             "p50": round(_percentile(ttfts, 50) * 1000, 1),
@@ -187,16 +272,18 @@ def main() -> None:
     parser.add_argument(
         "--tokens", default=None, help="tokens.json path (default: newest under .perf)"
     )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="API base URL (default: the URL recorded by seed_loadtest.py)",
+    )
     parser.add_argument("--out", default=None, help="result JSON path")
     args = parser.parse_args()
 
-    tokens_path = (
-        Path(args.tokens)
-        if args.tokens
-        else max(Path(".perf").glob("*/tokens.json"), key=lambda path: path.stat().st_mtime)
-    )
+    data, tokens_path = load_tokens(args.tokens)
+    base_url = resolve_base_url(args.base_url, data)
     output = Path(args.out) if args.out else tokens_path.parent / "sse_results.json"
-    asyncio.run(run(args.streams, tokens_path, output))
+    asyncio.run(run(args.streams, data, base_url, output))
 
 
 if __name__ == "__main__":

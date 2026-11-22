@@ -35,6 +35,13 @@ class UserModel(Base):
     role: Mapped[str] = mapped_column(
         String, default=ROLE_USER, server_default=ROLE_USER, nullable=False
     )
+    #: Server-side session generation.  Every access token carries the value it
+    #: was minted with (``tv``); incrementing this column invalidates *all*
+    #: outstanding tokens for the user at once (logout / "revoke everything"),
+    #: which a purely stateless JWT cannot do.
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

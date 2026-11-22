@@ -22,11 +22,26 @@ from sqlalchemy.orm import Mapped, mapped_column
 from src.app.core.database import Base
 
 APPROVAL_PENDING = "pending"
+#: The human approved the action and the runtime is executing the side effect.
+#: This transient state is what makes the decision atomic: the ``pending ->
+#: executing`` compare-and-set elects exactly one executor, so a crash mid-way
+#: can never leave a row that reads ``approved`` without an order id.
+APPROVAL_EXECUTING = "executing"
 APPROVAL_APPROVED = "approved"
 APPROVAL_REJECTED = "rejected"
 APPROVAL_EXPIRED = "expired"
+#: The decision was approved but the action could not be executed (for example
+#: the stock ran out while the approval was waiting).  Terminal and retryable.
+APPROVAL_FAILED = "failed"
 APPROVAL_STATUSES = frozenset(
-    {APPROVAL_PENDING, APPROVAL_APPROVED, APPROVAL_REJECTED, APPROVAL_EXPIRED}
+    {
+        APPROVAL_PENDING,
+        APPROVAL_EXECUTING,
+        APPROVAL_APPROVED,
+        APPROVAL_REJECTED,
+        APPROVAL_EXPIRED,
+        APPROVAL_FAILED,
+    }
 )
 
 

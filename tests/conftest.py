@@ -31,6 +31,11 @@ os.environ.update(
         "LOG_LEVEL": "WARNING",
         "LOG_FORMAT": "json",
         "RATE_LIMIT_ENABLED": "true",
+        # Explicitly pinned even though they are the defaults: the developer's
+        # `.env` is a *deployment* profile and may enable strict idempotency or
+        # require Redis.  Neither may change what the test suite asserts.
+        "IDEMPOTENCY_HEADER_REQUIRED": "false",
+        "REDIS_REQUIRED": "false",
         "FEISHU_APP_ID": "",
         "FEISHU_APP_SECRET": "",
         "FEISHU_VERIFICATION_TOKEN": "test-verification-token",
@@ -45,7 +50,15 @@ import pytest_asyncio  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 from src.app.core.compat import ensure_event_loop_policy  # noqa: E402
-from src.app.core.config import get_settings  # noqa: E402
+from src.app.core.config import Settings, get_settings  # noqa: E402
+
+# Tests must never read the developer's `.env` (strict idempotency, real API
+# keys, REDIS_REQUIRED, custom ports, ...).  `Settings` is imported here for the
+# first time, so its cached singleton was just built from `.env`; drop the
+# dotenv source and the cache, then every later `get_settings()` (including the
+# module-level app in `src.app.main`) is built from the pinned env vars above.
+Settings.model_config["env_file"] = None
+get_settings.cache_clear()
 
 # Only the PostgreSQL checkpointer test needs psycopg3's selector loop on
 # Windows; switching globally would slow the default Proactor-based test runs.

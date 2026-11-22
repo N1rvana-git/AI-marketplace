@@ -7,24 +7,27 @@ numbers instead of guessing:
 2. API latency for a dependency-free endpoint and a DB read;
 3. a single authenticated ``/buy`` request.
 
-    python scripts/perf/diagnose_latency.py --tokens .perf/<run>/tokens.json
+    python scripts/perf/seed_loadtest.py --buyers 20 --items 20 --stock 5
+    python scripts/perf/diagnose_latency.py
+    python scripts/perf/diagnose_latency.py --base-url http://127.0.0.1:8124
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import sys
 import time
+import uuid
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import asyncpg  # noqa: E402
-import httpx  # noqa: E402
-
-from src.app.core.config import get_settings  # noqa: E402
+import asyncpg
+import httpx
+from _common import load_tokens, preflight, resolve_base_url
+from src.app.core.config import get_settings
 
 
 def _dsn() -> str:
@@ -48,13 +51,12 @@ async def raw_commit_latency(rounds: int = 5) -> list[float]:
     return samples
 
 
-async def api_latency(tokens_path: Path, rounds: int) -> None:
-    data = json.loads(tokens_path.read_text(encoding="utf-8"))
-    base_url = str(data["base_url"])
+async def api_latency(data: dict[str, Any], base_url: str, rounds: int) -> None:
     item_id = int(data["item_id"])
     token = str(data["buyers"][0])
 
     async with httpx.AsyncClient(trust_env=False, timeout=30.0) as client:
+        await preflight(client, base_url, token)
         for path in ("/health/live", "/items"):
             samples: list[float] = []
             status = 0
@@ -74,7 +76,11 @@ async def api_latency(tokens_path: Path, rounds: int) -> None:
             started = time.perf_counter()
             response = await client.post(
                 f"{base_url}/items/{item_id}/buy",
-                headers={"Authorization": f"Bearer {token}"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    # Required when the API runs with IDEMPOTENCY_HEADER_REQUIRED.
+                    "X-Idempotency-Key": f"perf-diagnose-{uuid.uuid4().hex}",
+                },
             )
             buy_samples.append((time.perf_counter() - started) * 1000)
         buy_samples.sort()
@@ -94,7 +100,7 @@ async def raw_query_latency(rounds: int = 10) -> None:
                 await connection.fetch(sql)
                 samples.append((time.perf_counter() - started) * 1000)
             samples.sort()
-            print(f"asyncpg {sql[:32]:<32} p50={samples[len(samples)//2]:7.1f} ms")
+            print(f"asyncpg {sql[:32]:<32} p50={samples[len(samples) // 2]:7.1f} ms")
     finally:
         await connection.close()
 
@@ -113,22 +119,34 @@ async def orm_query_latency(rounds: int = 10) -> None:
                 await repository.list_items(session, skip=0, limit=20)
                 samples.append((time.perf_counter() - started) * 1000)
             samples.sort()
-            print(f"SQLAlchemy list_items              p50={samples[len(samples)//2]:7.1f} ms")
+            print(f"SQLAlchemy list_items              p50={samples[len(samples) // 2]:7.1f} ms")
     finally:
         await database.dispose()
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Latency decomposition")
-    parser.add_argument("--tokens", required=True, help="tokens.json from seed_loadtest.py")
+    parser.add_argument(
+        "--tokens",
+        default=None,
+        help="tokens.json from seed_loadtest.py (default: newest under .perf)",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="API base URL (default: the URL recorded by seed_loadtest.py)",
+    )
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
+
+    data, _tokens_path = load_tokens(args.tokens)
+    base_url = resolve_base_url(args.base_url, data)
 
     commits = await raw_commit_latency()
     print("PG INSERT+COMMIT ms:", [round(value, 1) for value in commits])
     await raw_query_latency()
     await orm_query_latency()
-    await api_latency(Path(args.tokens), args.rounds)
+    await api_latency(data, base_url, args.rounds)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ Rules:
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from typing import TYPE_CHECKING, Annotated, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
@@ -88,6 +88,27 @@ async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 
 
+def token_version_matches(payload: dict[str, Any], user: UserModel) -> bool:
+    """True when the token was minted for the account's *current* generation.
+
+    ``POST /auth/logout`` increments ``users.token_version``; every token issued
+    before that bump carries a stale ``tv`` and must be refused - including the
+    one that was leaked, and including a token already in an attacker's hands.
+
+    Tokens issued before the ``tv`` claim existed are legacy: they are accepted
+    only while the account is still on generation 1 (the generation they belong
+    to).  The first revocation moves the account past 1 and locks them out.
+    """
+
+    raw = payload.get("tv")
+    if raw is None:
+        return user.token_version == 1
+    try:
+        return int(raw) == int(user.token_version)
+    except (TypeError, ValueError):
+        return False
+
+
 async def get_current_user(
     token: Annotated[str, Depends(oauth2_scheme)],
     session: SessionDep,
@@ -103,6 +124,10 @@ async def get_current_user(
     user = await users_repository.get_by_id(session, user_id)
     if user is None:
         raise UnauthorizedError("用户不存在或已注销")
+    if not token_version_matches(payload, user):
+        # Server-side revocation: the JWT signature is valid but the session
+        # generation is stale (logout, or a token replayed after rotation).
+        raise UnauthorizedError("登录状态已失效，请重新登录")
     set_user_id(user.id)
     return user
 
@@ -120,6 +145,8 @@ async def get_current_user_optional(
     except Exception:
         return None
     user = await users_repository.get_by_id(session, user_id)
+    if user is not None and not token_version_matches(payload, user):
+        return None
     if user is not None:
         set_user_id(user.id)
     return user
@@ -127,6 +154,63 @@ async def get_current_user_optional(
 
 CurrentUser = Annotated[UserModel, Depends(get_current_user)]
 OptionalUser = Annotated[UserModel | None, Depends(get_current_user_optional)]
+
+
+# --------------------------------------------------------------------------- #
+# Detached authentication (long-lived streams / external I/O)
+# --------------------------------------------------------------------------- #
+#: Endpoints that stream for seconds or call an embedding/vision provider must
+#: not keep a pooled database connection for the duration of the response.
+#: FastAPI closes ``yield`` dependencies *after* the response finishes, so
+#: ``CurrentUser`` (which depends on ``SessionDep``) pins one connection per SSE
+#: stream - 50 streams exhausted QueuePool(size=10, overflow=20) and produced
+#: HTTP 500 ``sqlalchemy.exc.TimeoutError``.  These dependencies decode the JWT,
+#: checkout a session just for the user lookup, ``expunge`` the row and return
+#: the connection before the handler does any external I/O.
+async def _load_user_detached(request: Request, token: str) -> UserModel:
+    container = request.app.state.container
+    payload = container.token_service.decode_token(token)
+    try:
+        user_id = int(payload["sub"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UnauthorizedError("Could not validate credentials") from exc
+
+    async with container.database.session() as session:
+        user = await users_repository.get_by_id(session, user_id)
+        if user is None:
+            raise UnauthorizedError("用户不存在或已注销")
+        if not token_version_matches(payload, user):
+            raise UnauthorizedError("登录状态已失效，请重新登录")
+        # Detach before the context manager closes the session: the scalar
+        # columns stay readable, but the connection is back in the pool now.
+        session.expunge(user)
+    set_user_id(user.id)
+    return user
+
+
+async def get_current_user_detached(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    request: Request,
+) -> UserModel:
+    """Zero-connection auth for SSE and provider-bound endpoints."""
+
+    return await _load_user_detached(request, token)
+
+
+async def get_current_user_optional_detached(
+    token: Annotated[str | None, Depends(oauth2_scheme_optional)],
+    request: Request,
+) -> UserModel | None:
+    if not token:
+        return None
+    try:
+        return await _load_user_detached(request, token)
+    except UnauthorizedError:
+        return None
+
+
+DetachedCurrentUser = Annotated[UserModel, Depends(get_current_user_detached)]
+DetachedOptionalUser = Annotated[UserModel | None, Depends(get_current_user_optional_detached)]
 
 
 async def require_admin(user: CurrentUser) -> UserModel:
@@ -245,13 +329,17 @@ __all__ = [
     "IDEMPOTENCY_HEADER",
     "AdminUser",
     "CurrentUser",
+    "DetachedCurrentUser",
+    "DetachedOptionalUser",
     "OptionalUser",
     "SessionDep",
     "get_cache",
     "get_chat_service",
     "get_container",
     "get_current_user",
+    "get_current_user_detached",
     "get_current_user_optional",
+    "get_current_user_optional_detached",
     "get_database",
     "get_db_session",
     "get_rate_limiter",

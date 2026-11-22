@@ -82,6 +82,10 @@ class ItemRead(BaseModel):
     owner_id: int | None = None
     tags: list[TagRead] = Field(default_factory=list)
     created_at: datetime | None = None
+    #: Whether the *requesting* user has favourited this listing.  False for
+    #: anonymous requests; the social count is public either way.
+    favorited: bool = False
+    favourited_count: int = 0
 
 
 class ItemListResponse(BaseModel):
@@ -108,6 +112,9 @@ class TextSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query_text: str = Field(min_length=1, max_length=500)
+    #: Marketplace search shows "全部/出售/求购"; the assistant defaults to
+    #: sale listings only, so wants must be requested explicitly.
+    include_wants: bool = False
 
 
 class ItemSearchHit(ItemRead):

@@ -35,6 +35,9 @@ from src.app.modules.orders import service as orders_service
 from src.app.shared.deps import (
     AdminUser,
     CurrentUser,
+    DetachedCurrentUser,
+    DetachedOptionalUser,
+    OptionalUser,
     SessionDep,
     idempotency_guard,
     rate_limit,
@@ -84,9 +87,11 @@ async def create_new_item(
 @router.get("/", response_model=ItemListResponse, include_in_schema=False)
 async def read_items(
     session: SessionDep,
+    user: OptionalUser,
     params: PageParams = Depends(pagination_params),
     search: str | None = None,
     is_offer_filter: bool | None = None,
+    tag_id: int | None = None,
 ) -> ItemListResponse:
     items, total = await items_service.list_items(
         session,
@@ -94,10 +99,13 @@ async def read_items(
         limit=params.limit,
         search=search,
         is_offer=is_offer_filter,
+        tag_id=tag_id,
     )
     return ItemListResponse(
         total=total,
-        items=[ItemRead.model_validate(item) for item in items],
+        items=await items_service.serialize_items(
+            session, items, user_id=user.id if user is not None else None
+        ),
         skip=params.skip,
         limit=params.limit,
     )
@@ -110,14 +118,21 @@ async def read_items(
 async def get_my_dashboard(session: SessionDep, user: CurrentUser) -> dict[str, object]:
     from src.app.modules.items import repository as items_repository
 
-    my_items = await items_repository.list_for_owner(session, user.id)
+    # Bounded: the dashboard aggregates per-listing favourite counts, so it must
+    # never materialise an unbounded catalogue for a large seller.
+    my_items = await items_repository.list_for_owner(session, user.id, limit=200)
     my_orders = await orders_service.list_my_orders(session, user)
+    # One grouped aggregate instead of materialising every favouriting user of
+    # every listing I published (which was O(items x favourites) queries/rows).
+    favourite_counts = await items_repository.favourite_counts(
+        session, [item.id for item in my_items]
+    )
     return {
         "user_email": user.email,
         "stats": {
             "published_count": len(my_items),
             "orders_count": len(my_orders),
-            "favourites_count": sum(len(item.favourited_by) for item in my_items),
+            "favourites_count": sum(favourite_counts.values()),
         },
         "my_items": [
             {"id": item.id, "name": item.name, "price": item.price, "is_sold": item.is_sold}
@@ -155,14 +170,17 @@ async def get_secret_base(admin: AdminUser) -> dict[str, str]:
 async def upload_image(
     request: Request,
     file: UploadFile,
-    user: CurrentUser,
+    user: DetachedCurrentUser,
     _: None = Depends(rate_limit("upload", limit=30, window_seconds=60)),
 ) -> ImageUploadResponse:
     container = request.app.state.container
+    # ``save`` returns the bytes it already validated, so the embedding below
+    # reuses them instead of seeking the 10 MiB upload back to 0 and reading it
+    # a second time (double peak memory on every phone photo).
     stored = await container.storage.save(file, prefix="items")
     embedding = None
     try:
-        embedding = await container.vision.image_embedding(await _read_all(file))
+        embedding = await container.vision.image_embedding(stored.content)
     except FeatureUnavailableError:
         embedding = None
     return ImageUploadResponse(
@@ -180,17 +198,27 @@ async def upload_image(
 )
 async def search_items_by_image(
     request: Request,
-    session: SessionDep,
+    user: DetachedOptionalUser,
     file: UploadFile,
     _: None = Depends(rate_limit("search-image", limit=20, window_seconds=60)),
 ) -> ImageSearchResponse:
     container = request.app.state.container
-    hits, mode = await items_service.search_by_image(
-        session, await _read_all(file), vision=container.vision, limit=5
-    )
+    vision = container.vision
+    if vision is None or not getattr(vision, "available", False):
+        raise FeatureUnavailableError("以图搜图功能在当前部署中不可用")
+    # Inference runs first, with no pooled DB connection checked out.  Only the
+    # short scoring/serialisation statements below touch the database.
+    query_vector = await vision.image_embedding(await _read_all(file))
+    async with container.database.session() as session:
+        hits, mode = await items_service.search_by_image_vector(session, query_vector, limit=5)
+        reads = await items_service.serialize_items(
+            session,
+            [item for item, _score in hits],
+            user_id=user.id if user is not None else None,
+        )
     return ImageSearchResponse(
         message="检索成功",
-        data=[_hit(item, score) for item, score in hits],
+        data=[_hit(read, score) for read, (_item, score) in zip(reads, hits, strict=True)],
         mode=mode,
     )
 
@@ -202,21 +230,51 @@ async def search_items_by_image(
 )
 async def search_items_by_text(
     request: Request,
-    session: SessionDep,
+    user: DetachedOptionalUser,
     payload: TextSearchRequest,
     _: None = Depends(rate_limit("search-text", limit=30, window_seconds=60)),
 ) -> ImageSearchResponse:
     container = request.app.state.container
-    hits, mode = await items_service.search_by_text_hybrid(
-        session,
-        payload.query_text,
-        embeddings=container.embeddings,
-        vision=container.vision,
-        limit=5,
-    )
+    settings = request.app.state.settings
+    # Phase 1: text embedding (network) with no DB session held.
+    query_vector = await items_service.embed_query(container.embeddings, payload.query_text)
+    # Phase 2: short DB session for the hybrid retrieval itself.
+    async with container.database.session() as session:
+        hits, mode = await items_service.search_by_text_hybrid(
+            session,
+            payload.query_text,
+            embeddings=None,
+            vision=None,
+            limit=5,
+            include_wants=payload.include_wants,
+            query_vector=query_vector,
+            min_similarity=settings.EMBEDDING_MIN_SIMILARITY,
+        )
+    # Phase 3: CLIP cross-modal fallback, again with the model inference outside
+    # any DB session and a fresh short session for scoring.
+    if not hits and getattr(container.vision, "available", False):
+        try:
+            image_vector = await container.vision.text_embedding(payload.query_text)
+        except FeatureUnavailableError:
+            image_vector = None
+        if image_vector is not None:
+            async with container.database.session() as session:
+                hits = await items_service.search_by_image_vector_hits(
+                    session, image_vector, limit=5
+                )
+            if hits:
+                mode = "python"
+    async with container.database.session() as session:
+        reads = await items_service.serialize_items(
+            session,
+            [hit.item for hit in hits],
+            user_id=user.id if user is not None else None,
+        )
     return ImageSearchResponse(
         message=f"为您找到与 '{payload.query_text}' 相关的商品",
-        data=[_hit(hit.item, hit.score, hit.match_reason) for hit in hits],
+        data=[
+            _hit(read, hit.score, hit.match_reason) for read, hit in zip(reads, hits, strict=True)
+        ],
         mode=mode,
     )
 
@@ -229,7 +287,7 @@ async def search_items_by_text(
 async def analyze_uploaded_image(
     request: Request,
     file: UploadFile,
-    user: CurrentUser,
+    user: DetachedCurrentUser,
     _: None = Depends(rate_limit("analyze", limit=20, window_seconds=60)),
 ) -> AnalyzeUploadResponse:
     container = request.app.state.container
@@ -245,10 +303,12 @@ async def analyze_uploaded_image(
         "生活用品",
         "虚拟物品",
     ]
-    data = await _read_all(file)
+    # Single read: ``save`` hands back the validated bytes, so the vision model
+    # below receives exactly what was written (previously the stream was consumed
+    # by ``save`` and then re-read from offset 0, doubling peak memory).
     stored = await container.storage.save(file, prefix="analyze")
     try:
-        tags = await container.vision.predict_tags(data, candidates)
+        tags = await container.vision.predict_tags(stored.content, candidates)
     except FeatureUnavailableError:
         tags = []
     title = f"二手{tags[0]}，成色不错，价格好商量！" if tags else ""
@@ -280,7 +340,11 @@ async def read_tags(request: Request, session: SessionDep) -> list[TagRead]:
     "/tags/", response_model=TagRead, status_code=status.HTTP_201_CREATED, include_in_schema=False
 )
 async def create_tag_endpoint(
-    request: Request, payload: TagCreate, session: SessionDep, _user: CurrentUser
+    request: Request,
+    payload: TagCreate,
+    session: SessionDep,
+    _user: CurrentUser,
+    _: None = Depends(rate_limit("tags-create", limit=20, window_seconds=60)),
 ) -> TagRead:
     tag = await items_service.create_tag(
         session, payload.name, cache=request.app.state.container.cache
@@ -367,9 +431,13 @@ async def buy_item(
 
 
 @router.get("/{item_id}", response_model=ItemRead, summary="Get one listing")
-async def get_item(item_id: int, session: SessionDep) -> ItemRead:
+async def get_item(item_id: int, session: SessionDep, user: OptionalUser) -> ItemRead:
     item = await items_service.get_item_or_404(session, item_id)
-    return ItemRead.model_validate(item)
+    return (
+        await items_service.serialize_items(
+            session, [item], user_id=user.id if user is not None else None
+        )
+    )[0]
 
 
 @router.put("/{item_id}", response_model=ItemRead, summary="Update a listing")
@@ -377,7 +445,7 @@ async def update_item(
     item_id: int, payload: ItemUpdate, session: SessionDep, user: CurrentUser
 ) -> ItemRead:
     item = await items_service.update_item(session, item_id, payload, actor=user)
-    return ItemRead.model_validate(item)
+    return (await items_service.serialize_items(session, [item], user_id=user.id))[0]
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete a listing")
@@ -394,10 +462,9 @@ async def _read_all(file: UploadFile) -> bytes:
     return await file.read()
 
 
-def _hit(item: object, score: float, match_reason: str | None = None) -> ItemSearchHit:
-    base = ItemRead.model_validate(item)
+def _hit(read: ItemRead, score: float, match_reason: str | None = None) -> ItemSearchHit:
     return ItemSearchHit(
-        **base.model_dump(), score=round(float(score), 4), match_reason=match_reason
+        **read.model_dump(), score=round(float(score), 4), match_reason=match_reason
     )
 
 

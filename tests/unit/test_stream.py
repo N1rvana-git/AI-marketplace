@@ -58,6 +58,21 @@ async def test_buffer_is_bounded() -> None:
 
 
 @pytest.mark.asyncio
+async def test_buffer_is_scoped_per_run_key() -> None:
+    """A new turn on the same thread must not see the previous turn's frames."""
+
+    buffer = InMemoryStreamBuffer()
+    await buffer.append("chat:1:turn-a", "token", {"text": "旧"})
+    await buffer.append("chat:1:turn-a", "done", {})
+    await buffer.append("chat:1:turn-b", "token", {"text": "新"})
+
+    old = await buffer.read("chat:1:turn-a", None, block_ms=10)
+    new = await buffer.read("chat:1:turn-b", None, block_ms=10)
+    assert [entry.event for entry in old] == ["token", "done"]
+    assert [entry.data["text"] for entry in new] == ["新"]
+
+
+@pytest.mark.asyncio
 async def test_thread_lock_is_exclusive_and_reentrant_after_release() -> None:
     manager = ThreadLockManager(redis_manager=None, ttl=30)
 

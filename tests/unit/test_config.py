@@ -107,6 +107,23 @@ def test_zhipu_aliases_are_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.EMBEDDING_BASE_URL == "https://gateway.test/v1"
 
 
+def test_env_file_with_utf8_bom_does_not_hide_the_first_key(tmp_path) -> None:
+    """Windows editors may save `.env` as UTF-8 *with BOM*.
+
+    With ``env_file_encoding="utf-8"`` python-dotenv treats the BOM as part of
+    the first key name ("\\ufeffDATABASE_URL"), silently drops it and the app
+    falls back to the SQLite default - while every other key still applies.  The
+    "utf-8-sig" decoder must strip it.
+    """
+
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"\xef\xbb\xbfCACHE_TTL_SECONDS=42\nAPP_NAME=bom-test\n")
+
+    settings = Settings(_env_file=str(env_file))
+    assert settings.CACHE_TTL_SECONDS == 42
+    assert settings.APP_NAME == "bom-test"
+
+
 def test_cors_origins_include_documented_frontends() -> None:
     settings = _settings(ENVIRONMENT="development", CORS_ORIGINS="https://a.example")
     assert "https://a.example" in settings.cors_origins

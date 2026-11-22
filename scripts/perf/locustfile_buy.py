@@ -7,12 +7,14 @@ Expected outcomes:
 * anything else (5xx, 409 lock contention, 429) is a real failure.
 
 Run (from the repo root, ``PYTHONUTF8=1`` avoids a GBK pyproject read on
-Chinese Windows):
+Chinese Windows; seed first with ``scripts/perf/seed_loadtest.py``):
 
     $env:PYTHONUTF8="1"
     $env:PERF_TOKENS=".perf/<run>/tokens.json"
     locust -f scripts/perf/locustfile_buy.py --headless -u 100 -r 150 -t 8s \
-           --host http://127.0.0.1:8124 --csv .perf/<run>/buy --only-summary
+           --host http://127.0.0.1:8000 --csv .perf/<run>/buy --only-summary
+
+Without ``PERF_TOKENS`` the newest ``.perf/*/tokens.json`` is used.
 """
 
 from __future__ import annotations
@@ -20,11 +22,26 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 
 from locust import HttpUser, between, events, task
 
-_TOKENS_PATH = Path(os.environ.get("PERF_TOKENS", ".perf/tokens.json"))
+
+def _tokens_path() -> Path:
+    explicit = os.environ.get("PERF_TOKENS")
+    if explicit:
+        return Path(explicit)
+    candidates = list(Path(".perf").glob("*/tokens.json"))
+    if not candidates:
+        raise SystemExit(
+            "no tokens.json under .perf/ - seed first:\n"
+            "  python scripts/perf/seed_loadtest.py --buyers 120 --stock 5"
+        )
+    return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+_TOKENS_PATH = _tokens_path()
 _DATA = json.loads(_TOKENS_PATH.read_text(encoding="utf-8"))
 _BUYERS: list[str] = list(_DATA["buyers"])
 _ITEM_ID: int = int(_DATA["item_id"])
@@ -34,15 +51,12 @@ _BURST: dict[str, float | int | None] = {"first": None, "last": None, "count": 0
 
 
 @events.quitting.add_listener
-def _report_burst(environment, **kwargs) -> None:  # noqa: ANN001
+def _report_burst(environment, **kwargs) -> None:
     first, last = _BURST["first"], _BURST["last"]
     count = int(_BURST["count"] or 0)
     if isinstance(first, float) and isinstance(last, float) and count:
         span = max(last - first, 1e-9)
-        print(
-            f"BURST count={count} span={span:.3f}s "
-            f"throughput={count / span:.1f} req/s"
-        )
+        print(f"BURST count={count} span={span:.3f}s throughput={count / span:.1f} req/s")
 
 
 class Buyer(HttpUser):
@@ -72,7 +86,12 @@ class Buyer(HttpUser):
         started = time.perf_counter()
         with self.client.post(
             f"/items/{self.item_id}/buy",
-            headers=self.headers,
+            headers={
+                **self.headers,
+                # Required when IDEMPOTENCY_HEADER_REQUIRED=true; a unique key
+                # per iteration keeps every request a real purchase attempt.
+                "X-Idempotency-Key": f"perf-locust-{uuid.uuid4().hex}",
+            },
             catch_response=True,
             name="POST /items/[id]/buy",
         ) as response:

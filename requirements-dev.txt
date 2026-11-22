@@ -12,3 +12,6 @@ ruff>=0.6
 mypy>=1.10
 pre-commit>=3.7
 httpx>=0.26,<1.0
+# CI security gate (see .github/workflows/ci.yml: "Security scan").
+bandit>=1.7,<2.0
+pip-audit>=2.7,<3.0

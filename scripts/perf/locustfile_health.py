@@ -2,7 +2,7 @@
 
     $env:PYTHONUTF8="1"
     locust -f scripts/perf/locustfile_health.py --headless -u 100 -r 200 -t 10s \
-           --host http://127.0.0.1:8124 --only-summary
+           --host http://127.0.0.1:8000 --only-summary
 """
 
 from __future__ import annotations

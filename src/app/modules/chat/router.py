@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
@@ -16,6 +16,7 @@ from src.app.modules.chat.service import (
 )
 from src.app.shared.deps import (
     CurrentUser,
+    DetachedCurrentUser,
     OptionalUser,
     SessionDep,
     get_chat_service,
@@ -85,7 +86,9 @@ def _thread_id(payload: ChatRequestIn, header_value: str | None, user_id: int) -
 async def chat_stream(
     request: Request,
     payload: ChatRequestIn,
-    user: CurrentUser,
+    # Detached: the SSE response lives for seconds, so this dependency must not
+    # pin a pooled DB connection (the 50-stream QueuePool exhaustion bug).
+    user: DetachedCurrentUser,
     service: ChatService = Depends(get_chat_service),
     x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
     x_thread_id: str | None = Header(default=None, alias="X-Thread-ID"),
@@ -116,8 +119,10 @@ async def chat_stream(
 async def get_ai_history(
     user: OptionalUser,
     service: ChatService = Depends(get_chat_service),
-    skip: int = 0,
-    limit: int = 20,
+    # Bounded pagination: an unbounded ``skip``/``limit`` let any caller ask the
+    # database for the whole history table (and materialise it in memory).
+    skip: int = Query(0, ge=0, le=100_000),
+    limit: int = Query(20, ge=1, le=100),
     thread_id: str | None = None,
 ) -> list[dict[str, object]]:
     if user is None:

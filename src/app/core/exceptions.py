@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.app.core.context import get_trace_id
@@ -80,6 +81,18 @@ class ConflictError(AppError):
 class IdempotencyConflict(ConflictError):
     code = "IDEMPOTENCY_IN_PROGRESS"
     default_message = "The same request is still being processed"
+
+
+class ItemHasOrdersError(ConflictError):
+    """A listing with historical orders must never be hard-deleted.
+
+    ``orders.item_id`` is ``ON DELETE RESTRICT``, so PostgreSQL raises an
+    ``IntegrityError``; we surface it as a 409 with a message the marketplace UI
+    shows verbatim (delete dialog + table banner).
+    """
+
+    code = "ITEM_HAS_ORDERS"
+    default_message = "该商品已有历史订单，无法删除；可改为下架或标记为已售罄"
 
 
 class PermissionDeniedError(AppError):
@@ -154,11 +167,36 @@ def _response(
     return JSONResponse(status_code=status_code, content=dict(payload), headers=dict(headers or {}))
 
 
+def _trace_id_for(request: Request) -> str:
+    """Trace id that also works outside ``RequestContextMiddleware``.
+
+    Starlette installs the ``Exception`` handler on ``ServerErrorMiddleware``,
+    which is *outer* to user middleware: by the time an unhandled exception is
+    rendered the request contextvar has already been reset, so ``get_trace_id()``
+    returned ``""`` and the 500 body/header lost correlation.  The middleware
+    also copies the id into ``scope["state"]``, which survives.
+    """
+
+    trace_id = get_trace_id()
+    if trace_id:
+        return trace_id
+    state = request.scope.get("state") or {}
+    return str(state.get("trace_id") or "")
+
+
+def _trace_headers(request: Request, headers: Mapping[str, str] | None = None) -> dict[str, str]:
+    merged = dict(headers or {})
+    trace_id = _trace_id_for(request)
+    if trace_id:
+        merged.setdefault("X-Trace-ID", trace_id)
+    return merged
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Attach every handler once; called from ``create_app``."""
 
     @app.exception_handler(AppError)
-    async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:
+    async def _handle_app_error(request: Request, exc: AppError) -> JSONResponse:
         log = logger.warning if exc.status_code < 500 else logger.error
         log(
             "domain error",
@@ -169,32 +207,75 @@ def register_exception_handlers(app: FastAPI) -> None:
                 error_detail=exc.details,
             ),
         )
-        return _response(exc.status_code, exc.to_payload(), exc.headers)
+        payload = exc.to_payload()
+        trace_id = _trace_id_for(request)
+        if trace_id:
+            payload["error"]["trace_id"] = trace_id
+        return _response(exc.status_code, payload, _trace_headers(request, exc.headers))
 
     @app.exception_handler(RequestValidationError)
-    async def _handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def _handle_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
         details = {"errors": _jsonable_errors(exc.errors())}
         error = ValidationError(details=details)
-        return _response(error.status_code, error.to_payload())
+        payload = error.to_payload()
+        trace_id = _trace_id_for(request)
+        if trace_id:
+            payload["error"]["trace_id"] = trace_id
+        return _response(error.status_code, payload, _trace_headers(request))
 
     @app.exception_handler(StarletteHTTPException)
-    async def _handle_http_exception(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = _CODE_BY_STATUS.get(exc.status_code, "HTTP_ERROR")
+        trace_id = _trace_id_for(request)
         payload = {
             "error": {
                 "code": code,
                 "message": str(exc.detail),
-                "trace_id": get_trace_id(),
+                "trace_id": trace_id,
                 "details": {},
             },
             "detail": exc.detail,
         }
-        return _response(exc.status_code, payload, getattr(exc, "headers", None))
+        return _response(
+            exc.status_code, payload, _trace_headers(request, getattr(exc, "headers", None))
+        )
+
+    @app.exception_handler(SATimeoutError)
+    async def _handle_db_pool_timeout(request: Request, exc: SATimeoutError) -> JSONResponse:
+        """A pinned/exhausted connection pool is a *dependency* failure.
+
+        Surfacing ``sqlalchemy.exc.TimeoutError`` as a controlled 503 (instead
+        of a bare 500) lets clients/load balancers retry with backoff and makes
+        the incident attributable from the error code alone.
+        """
+
+        trace_id = _trace_id_for(request)
+        logger.error(
+            "database connection pool timed out",
+            extra=log_extra(
+                event="db_pool_timeout",
+                error_code="DEPENDENCY_UNAVAILABLE",
+                trace_id=trace_id,
+                error=str(exc)[:300],
+            ),
+        )
+        error = DependencyUnavailableError(
+            "服务繁忙，请稍后重试",
+            details={"reason": "database_pool_timeout"},
+        )
+        payload = error.to_payload()
+        payload["error"]["trace_id"] = trace_id
+        return _response(503, payload, _trace_headers(request, error.headers))
 
     @app.exception_handler(Exception)
-    async def _handle_unexpected(_: Request, exc: Exception) -> JSONResponse:
-        trace_id = get_trace_id()
-        logger.exception("unhandled exception", extra=log_extra(event="unhandled_exception"))
+    async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
+        trace_id = _trace_id_for(request)
+        logger.exception(
+            "unhandled exception",
+            extra=log_extra(event="unhandled_exception", trace_id=trace_id),
+        )
         return _response(
             500,
             {
@@ -206,6 +287,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 },
                 "detail": "Internal server error",
             },
+            _trace_headers(request),
         )
 
 
@@ -243,6 +325,7 @@ __all__ = [
     "DependencyUnavailableError",
     "FeatureUnavailableError",
     "IdempotencyConflict",
+    "ItemHasOrdersError",
     "NotFoundError",
     "OutOfStockError",
     "PayloadTooLargeError",

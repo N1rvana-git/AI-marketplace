@@ -28,8 +28,9 @@ from typing import Any, Literal, Protocol
 from src.app.core.exceptions import ApprovalRequiredError
 from src.app.core.logging import get_logger
 from src.app.modules.chat import approvals
-from src.app.modules.chat.intent import classify_intent
+from src.app.modules.chat.intent import classify_intent_with_history
 from src.app.modules.chat.llm_gateway import LLMGateway
+from src.app.modules.chat.models import APPROVAL_PENDING
 from src.app.modules.chat.reflection import inject_reflection, is_error_result
 from src.app.modules.chat.tools import ToolContext, ToolDeps, execute_tool, openai_tools
 
@@ -85,15 +86,14 @@ class NativeAgentRuntime:
         cancel_event: asyncio.Event,
     ) -> AsyncIterator[AgentEvent]:
         working: list[dict[str, Any]] = list(messages[-self.context_messages :])
-        last_user = next(
-            (
-                str(item.get("content") or "")
-                for item in reversed(working)
-                if item.get("role") == "user"
-            ),
-            "",
+        user_texts = [
+            str(item.get("content") or "") for item in working if item.get("role") == "user"
+        ]
+        decision = classify_intent_with_history(
+            user_texts[-1] if user_texts else "",
+            user_texts[:-1],
         )
-        decision = classify_intent(last_user)
+        allowed_tools = set(decision.tools)
         yield AgentEvent("intent", {"intent": decision.intent, "tools": list(decision.tools)})
         retry_counts: dict[str, int] = {}
 
@@ -159,6 +159,21 @@ class NativeAgentRuntime:
                 yield AgentEvent(
                     "tool_start", {"name": call.name, "arguments": _safe_json(call.arguments)}
                 )
+                if call.name not in allowed_tools:
+                    # The native API only returns requested tools, but the DSML
+                    # fallback can surface any name the model writes in text.
+                    # Enforce the same allow-list the LangGraph runtime uses.
+                    result = json.dumps(
+                        {
+                            "status": "error",
+                            "code": "TOOL_NOT_ALLOWED",
+                            "message": f"当前意图 {decision.intent} 不允许调用 {call.name}",
+                        },
+                        ensure_ascii=False,
+                    )
+                    working.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                    yield AgentEvent("tool_end", {"name": call.name, "ok": False})
+                    continue
                 arguments: dict[str, Any] = {}
                 try:
                     parsed = json.loads(call.arguments or "{}")
@@ -184,6 +199,28 @@ class NativeAgentRuntime:
                         details=exc.details,
                         reason=exc.message,
                     )
+                    # Second guard (the service already guarantees this): never
+                    # surface an interrupt card for a row that is not pending,
+                    # otherwise a decided approval reappears as a ghost card.
+                    if approval.status != APPROVAL_PENDING:
+                        logger.error(
+                            "approval is not pending; refusing to emit interrupt",
+                            extra={
+                                "ctx_approval_id": approval.id,
+                                "ctx_status": approval.status,
+                                "ctx_thread_id": thread_id,
+                            },
+                        )
+                        yield AgentEvent(
+                            "error",
+                            {
+                                "message": "审批状态异常，请稍后重试。",
+                                "code": "APPROVAL_STATE_INVALID",
+                                "approval_id": approval.id,
+                                "status": approval.status,
+                            },
+                        )
+                        return
                     message = (
                         f"这笔订单金额（￥{exc.details.get('amount', 0):.2f}）超过了自动授权额度，"
                         "已提交人工审核。审核通过后会立即为您下单，请稍候。"
@@ -195,9 +232,7 @@ class NativeAgentRuntime:
                             "thread_id": thread_id,
                             "action": approval.action,
                             "reason": approval.reason,
-                            "expires_at": approval.expires_at.isoformat()
-                            if approval.expires_at
-                            else None,
+                            "expires_at": approvals.isoformat_utc(approval.expires_at),
                             "payload": exc.details,
                             "message": message,
                         },

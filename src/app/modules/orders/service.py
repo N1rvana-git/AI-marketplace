@@ -48,7 +48,17 @@ async def purchase(
     idempotency_key: str | None = None,
     require_approval: bool = False,
     dispatcher: Any | None = None,
+    commit: bool = True,
 ) -> PurchaseResult:
+    """Reserve stock and create the order.
+
+    ``commit=False`` leaves the order **flushed but uncommitted** (and skips the
+    asynchronous seller notification), which lets the approval path include the
+    order, the stock decrement and the approval's terminal state in one atomic
+    transaction.  Every existing caller keeps the historical commit-on-success
+    behaviour through the default.
+    """
+
     if quantity < 1:
         raise BusinessRuleViolation("购买数量必须大于 0")
 
@@ -105,7 +115,7 @@ async def purchase(
         idempotency_key=idempotency_key,
     )
     try:
-        await repository.create(session, order)
+        await repository.create(session, order, commit=commit)
     except IntegrityError:
         # Another replica won the race for the same idempotency key: undo the
         # stock reservation and return its order instead.
@@ -138,7 +148,18 @@ async def purchase(
             "ctx_remaining": remaining,
         },
     )
-    await _notify_seller(dispatcher, item=item, buyer=buyer, address=address, quantity=quantity)
+    if commit:
+        # Only after the order is durable: notifying the seller about a purchase
+        # that a later rollback discards would be a false alert.  A caller that
+        # owns the transaction (``commit=False``) fires the notification after
+        # its own commit.
+        await notify_order_placed(
+            dispatcher,
+            item_id=item.id,
+            buyer_id=buyer.id,
+            address=address,
+            quantity=quantity,
+        )
     return PurchaseResult(
         order=order,
         item_name=item.name,
@@ -157,28 +178,32 @@ async def _load_item(session: AsyncSession, item_id: int) -> ItemModel:
     return item
 
 
-async def _notify_seller(
+async def notify_order_placed(
     dispatcher: Any | None,
     *,
-    item: ItemModel,
-    buyer: UserModel,
+    item_id: int,
+    buyer_id: int,
     address: str | None,
     quantity: int,
 ) -> None:
-    """Fire-and-forget notification: never blocks or fails the purchase."""
+    """Fire-and-forget notification: never blocks or fails the purchase.
+
+    Public so a caller that owns the transaction (approval fencing) can fire it
+    *after* its own commit, keeping "notified" and "durable" in lock-step.
+    """
 
     if dispatcher is None:
         return
     try:
         await dispatcher.enqueue(
             "notifications.order_alert",
-            item_id=item.id,
-            buyer_id=buyer.id,
+            item_id=item_id,
+            buyer_id=buyer_id,
             address=address or "",
             quantity=quantity,
         )
     except Exception:
-        logger.exception("failed to enqueue order notification", extra={"ctx_item_id": item.id})
+        logger.exception("failed to enqueue order notification", extra={"ctx_item_id": item_id})
 
 
 async def list_my_orders(
@@ -187,4 +212,4 @@ async def list_my_orders(
     return await repository.list_by_buyer(session, buyer.id, limit=limit)
 
 
-__all__ = ["PurchaseResult", "list_my_orders", "purchase"]
+__all__ = ["PurchaseResult", "list_my_orders", "notify_order_placed", "purchase"]

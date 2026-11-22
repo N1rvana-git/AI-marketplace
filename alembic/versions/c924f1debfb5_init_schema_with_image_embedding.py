@@ -14,7 +14,7 @@ import pgvector
 
 # revision identifiers, used by Alembic.
 revision: str = "c924f1debfb5"
-down_revision: Union[str, Sequence[str], None] = None
+down_revision: Union[str, Sequence[str], None] = "a8d3e6f1c204"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

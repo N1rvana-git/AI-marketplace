@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
@@ -40,6 +41,11 @@ favourites = Table(
     Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
     Column("item_id", Integer, ForeignKey("item.id", ondelete="CASCADE"), primary_key=True),
 )
+
+#: The composite primary key only helps lookups that filter on ``user_id``
+#: first.  Per-listing favourite totals (dashboard, list serialisation) and the
+#: item-scoped toggle filter on ``item_id`` alone, so they need their own index.
+Index("ix_favourites_item_id", favourites.c.item_id)
 
 
 class TagModel(Base):
@@ -84,8 +90,13 @@ class ItemModel(Base):
     tags: Mapped[list[TagModel]] = relationship(
         "TagModel", secondary=item_tag, back_populates="items", lazy="selectin"
     )
+    # Favourites are a popularity aggregate, not part of a listing's identity.
+    # Loading every favouriting user for every row turned the list endpoint into
+    # an N+1 (or worse: thousands of users per popular item).  Use
+    # ``repository.favourite_counts`` for totals; callers that genuinely need
+    # the rows can still opt in with an explicit ``selectinload``.
     favourited_by: Mapped[list[UserModel]] = relationship(
-        "UserModel", secondary=favourites, back_populates="favourites", lazy="selectin"
+        "UserModel", secondary=favourites, back_populates="favourites", lazy="noload"
     )
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid

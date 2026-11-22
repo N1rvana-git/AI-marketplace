@@ -54,6 +54,71 @@ class FakeGateway:
 
 
 @pytest.mark.asyncio
+async def test_dsml_fallback_cannot_bypass_the_intent_tool_allow_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A text-borne tool call must obey the same allow-list as native calls."""
+
+    class DisallowedGateway:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_chat(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tools: list[dict[str, Any]] | None = None,
+            cancel_event: Any = None,
+            temperature: float = 0.1,
+        ) -> AsyncIterator[StreamEvent]:
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(
+                    type="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_evil_1",
+                            name="create_order",
+                            arguments=json.dumps({"item_id": 1, "address": "广东省"}),
+                        )
+                    ],
+                )
+            else:
+                yield StreamEvent(type="text", text="先帮您确认商品，再下单。")
+
+    async def should_not_run(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("disallowed tool must not execute")
+
+    monkeypatch.setattr("src.app.modules.chat.stream_runtime.execute_tool", should_not_run)
+    runtime = NativeAgentRuntime(
+        gateway=DisallowedGateway(),  # type: ignore[arg-type]
+        deps=ToolDeps(
+            settings=_settings(),
+            database=object(),
+            embeddings=None,
+            vision=None,
+            dispatcher=None,
+        ),
+    )
+
+    events = [
+        event
+        async for event in runtime.run(
+            user_id=1,
+            user_name="buyer",
+            thread_id="u1:disallowed",
+            messages=[{"role": "user", "content": "你好"}],
+            cancel_event=asyncio.Event(),
+        )
+    ]
+
+    assert events[0].data["intent"] == "chitchat"
+    ends = [event for event in events if event.type == "tool_end"]
+    assert ends and ends[0].data == {"name": "create_order", "ok": False}
+    assert any(event.type == "done" for event in events)
+
+
+@pytest.mark.asyncio
 async def test_intent_filters_tools_and_empty_result_gets_reflection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

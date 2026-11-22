@@ -14,10 +14,20 @@ async def get_by_idempotency_key(session: AsyncSession, key: str) -> OrderModel 
     return (await session.execute(stmt)).scalars().first()
 
 
-async def create(session: AsyncSession, order: OrderModel) -> OrderModel:
+async def create(session: AsyncSession, order: OrderModel, *, commit: bool = True) -> OrderModel:
+    """Insert the order.
+
+    ``commit=False`` only flushes: the caller owns the transaction and may still
+    roll it back (approval fencing), so the row and its stock reservation are
+    committed or discarded together.
+    """
+
     session.add(order)
-    await session.commit()
-    await session.refresh(order)
+    if commit:
+        await session.commit()
+        await session.refresh(order)
+    else:
+        await session.flush()
     return order
 
 
@@ -44,4 +54,16 @@ async def list_for_item(session: AsyncSession, item_id: int) -> list[OrderModel]
     return list((await session.execute(stmt)).scalars().all())
 
 
-__all__ = ["count_by_buyer", "create", "get_by_idempotency_key", "list_by_buyer", "list_for_item"]
+async def count_for_item(session: AsyncSession, item_id: int) -> int:
+    stmt = select(func.count()).select_from(OrderModel).where(OrderModel.item_id == item_id)
+    return int(await session.scalar(stmt) or 0)
+
+
+__all__ = [
+    "count_by_buyer",
+    "count_for_item",
+    "create",
+    "get_by_idempotency_key",
+    "list_by_buyer",
+    "list_for_item",
+]

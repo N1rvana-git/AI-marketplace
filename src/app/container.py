@@ -258,20 +258,57 @@ class AppContainer:
 
     # ----------------------------------------------------------------- internal
     async def _cleanup_loop(self) -> None:
-        from src.app.modules.chat import approvals
-
         interval = self.settings.AGENT_CLEANUP_INTERVAL_SECONDS
         while True:
             try:
                 await asyncio.sleep(interval)
-                async with self.database.session() as session:
-                    expired = await approvals.expire_stale(session)
-                if expired:
-                    logger.info("agent approvals expired", extra=log_extra(count=expired))
+                await self._cleanup_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("approval cleanup iteration failed")
+
+    async def _cleanup_cycle(self) -> None:
+        """One maintenance pass: expire pending rows, then heal orphaned ones.
+
+        Each step owns its error handling: a broken statement in one query must
+        never skip the other, and neither may kill the loop (that would silently
+        disable cleanup).  Kept separate from the loop so it can be tested
+        without waiting for the real interval.
+        """
+
+        from src.app.modules.chat import approvals
+
+        stale_seconds = self.settings.AGENT_APPROVAL_EXECUTING_STALE_SECONDS
+        expired = 0
+        healed = 0
+        failed = 0
+        try:
+            async with self.database.session() as session:
+                expired = await approvals.expire_stale(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("approval expiry iteration failed")
+        try:
+            async with self.database.session() as session:
+                reconciled = await approvals.reconcile_stuck_executing(
+                    session,
+                    stale_after_seconds=stale_seconds,
+                )
+            healed = int(reconciled.get("healed", 0))
+            failed = int(reconciled.get("failed", 0))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("approval reconciliation iteration failed")
+        if expired:
+            logger.info("agent approvals expired", extra=log_extra(count=expired))
+        if healed or failed:
+            logger.info(
+                "agent approvals reconciled",
+                extra=log_extra(healed=healed, failed=failed),
+            )
 
 
 _container: AppContainer | None = None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.modules.users.models import UserModel
@@ -40,7 +40,27 @@ async def count_by_email(session: AsyncSession, email: str) -> int:
     return int(await session.scalar(stmt) or 0)
 
 
+async def bump_token_version(session: AsyncSession, user_id: int) -> int:
+    """Atomically revoke every outstanding token of one account.
+
+    ``token_version = token_version + 1`` is evaluated by the database, so two
+    concurrent logouts (or a logout racing a refresh) cannot lose an increment
+    the way a ``SELECT then +1`` round-trip could.  Returns the new generation.
+    """
+
+    await session.execute(
+        update(UserModel)
+        .where(UserModel.id == user_id)
+        .values(token_version=UserModel.token_version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    version = await session.scalar(select(UserModel.token_version).where(UserModel.id == user_id))
+    return int(version or 0)
+
+
 __all__ = [
+    "bump_token_version",
     "count_by_email",
     "get_by_email",
     "get_by_feishu_open_id",

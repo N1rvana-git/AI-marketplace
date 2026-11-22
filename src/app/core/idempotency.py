@@ -232,13 +232,25 @@ class IdempotencyGuard:
     def enabled(self) -> bool:
         return self.store is not None and bool(self.key)
 
+    def _require_store(self) -> tuple[IdempotencyStore, str]:
+        """Narrow the optional store/key for callers that already checked ``enabled``.
+
+        An explicit raise instead of ``assert``: assertions are stripped under
+        ``python -O``, and silently proceeding with a half-configured guard would
+        turn an idempotency guarantee into "best effort".
+        """
+
+        if self.store is None or self.key is None:  # pragma: no cover - .enabled guard
+            raise RuntimeError("idempotency guard is not configured")
+        return self.store, str(self.key)
+
     async def begin(self) -> IdempotencyOutcome:
         if not self.enabled:
             self.outcome = IdempotencyOutcome.STARTED
             return self.outcome
-        assert self.store is not None and self.key is not None
-        outcome, record = await self.store.begin(
-            self.key,
+        store, key = self._require_store()
+        outcome, record = await store.begin(
+            key,
             fingerprint=self.fingerprint,
             ttl=self.ttl,
             pending_ttl=self.pending_ttl,
@@ -251,9 +263,9 @@ class IdempotencyGuard:
     async def remember(self, body: Any, *, status_code: int = 200) -> None:
         if not self.enabled or not self._started:
             return
-        assert self.store is not None and self.key is not None
-        await self.store.complete(
-            self.key,
+        store, key = self._require_store()
+        await store.complete(
+            key,
             IdempotencyRecord(
                 state="completed",
                 status_code=status_code,
@@ -269,8 +281,8 @@ class IdempotencyGuard:
 
         if not self.enabled or not self._started or self._remembered:
             return
-        assert self.store is not None and self.key is not None
-        await self.store.release(self.key)
+        store, key = self._require_store()
+        await store.release(key)
 
 
 def body_fingerprint(*parts: str) -> str:

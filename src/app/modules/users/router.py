@@ -9,6 +9,7 @@ from src.app.modules.users import service as users_service
 from src.app.modules.users.schemas import (
     UserAdminView,
     UserPublic,
+    UserPublicProfile,
     UserRegister,
     UserRoleUpdate,
 )
@@ -81,10 +82,16 @@ async def update_user_role(
     return UserPublic.model_validate(updated)
 
 
-@router.get("/{user_id}", response_model=UserPublic, summary="Public user profile")
-async def get_user_info(user_id: int, session: SessionDep) -> UserPublic:
+@router.get(
+    "/{user_id}",
+    response_model=UserPublicProfile,
+    summary="Public user profile (no PII, no role)",
+)
+async def get_user_info(user_id: int, session: SessionDep) -> UserPublicProfile:
     user = await users_service.get_user_or_404(session, user_id)
-    return UserPublic.model_validate(user)
+    # Anonymous endpoint: the response model is the redaction boundary.  Using
+    # ``UserPublic`` here leaked e-mail + role to any unauthenticated caller.
+    return UserPublicProfile.model_validate(user)
 
 
 __all__ = ["router"]

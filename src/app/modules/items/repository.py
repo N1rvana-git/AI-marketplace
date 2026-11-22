@@ -8,14 +8,23 @@ silently ignores.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.app.core.logging import get_logger, log_extra
 from src.app.modules.items.models import ItemModel, TagModel, favourites
 from src.app.shared.hybrid_rrf import HybridHit, fuse_ranked
+from src.app.shared.vector_math import cosine_similarity, supports_pgvector
+
+logger = get_logger(__name__)
+
+#: Mirrors ``Settings.EMBEDDING_MIN_SIMILARITY``; callers pass the configured
+#: value explicitly, the default keeps direct/unit calls sensible.
+DEFAULT_MIN_SIMILARITY = 0.35
 
 
 async def list_items(
@@ -26,6 +35,7 @@ async def list_items(
     search: str | None = None,
     is_offer: bool | None = None,
     owner_id: int | None = None,
+    tag_id: int | None = None,
     in_stock_only: bool = False,
 ) -> tuple[list[ItemModel], int]:
     filters = []
@@ -36,6 +46,11 @@ async def list_items(
         filters.append(or_(ItemModel.name.ilike(pattern), ItemModel.image_path.ilike(pattern)))
     if owner_id is not None:
         filters.append(ItemModel.owner_id == owner_id)
+    if tag_id is not None:
+        # Exact tag membership, independent of the listing name.  Filtering on
+        # ``search=<tag name>`` misses tagged listings whose name does not
+        # contain the tag text.
+        filters.append(ItemModel.tags.any(TagModel.id == tag_id))
     if in_stock_only:
         filters.append(ItemModel.inventory > 0)
 
@@ -48,16 +63,28 @@ async def list_items(
 
 
 async def get_by_id(session: AsyncSession, item_id: int) -> ItemModel | None:
-    stmt = (
-        select(ItemModel)
-        .options(selectinload(ItemModel.tags), selectinload(ItemModel.favourited_by))
-        .where(ItemModel.id == item_id)
-    )
+    # ``tags`` are needed to render a listing; ``favourited_by`` is not (totals
+    # come from ``favourite_counts``), so it is intentionally not eager-loaded.
+    stmt = select(ItemModel).options(selectinload(ItemModel.tags)).where(ItemModel.id == item_id)
     return (await session.execute(stmt)).scalars().first()
 
 
-async def list_for_owner(session: AsyncSession, owner_id: int) -> list[ItemModel]:
-    stmt = select(ItemModel).where(ItemModel.owner_id == owner_id).order_by(ItemModel.id.desc())
+async def list_for_owner(
+    session: AsyncSession, owner_id: int, *, limit: int = 200
+) -> list[ItemModel]:
+    """Newest listings of one owner, hard-capped for the dashboard.
+
+    The dashboard aggregates favourite counts for every returned row, so an
+    unbounded list would let a large seller materialise the whole catalogue in
+    memory on a single request (O(items) rows + O(items) IN() parameters).
+    """
+
+    stmt = (
+        select(ItemModel)
+        .where(ItemModel.owner_id == owner_id)
+        .order_by(ItemModel.id.desc())
+        .limit(limit)
+    )
     return list((await session.execute(stmt)).scalars().all())
 
 
@@ -117,35 +144,78 @@ async def search_by_text_embedding(
     vector: list[float],
     *,
     limit: int = 5,
-    keyword: str | None = None,
+    keyword: str | None = None,  # accepted for compatibility; deliberately ignored
     category: str | None = None,
     min_price: float | None = None,
     max_price: float | None = None,
+    include_wants: bool = False,
+    min_similarity: float = DEFAULT_MIN_SIMILARITY,
 ) -> list[tuple[ItemModel, float]]:
-    """pgvector cosine search. Caller must ensure the dialect is PostgreSQL."""
+    """Cosine semantic recall over **structured filters only**.
 
-    distance = ItemModel.embedding.cosine_distance(vector)
-    stmt = (
-        select(ItemModel, distance.label("distance"))
-        .where(*_item_filters(keyword, category, min_price, max_price))
-        .where(ItemModel.embedding.is_not(None))
-        .order_by(distance)
-        .limit(limit)
+    ``keyword`` is accepted for backwards compatibility but has no effect: the
+    semantic leg must never require a natural-language query to appear literally
+    in a listing name.  Doing so was the ``mode=hybrid, hits=0`` production bug -
+    a true 0.4916 similarity was discarded by
+    ``name ILIKE '%打 CS2 用的高刷屏幕%'``.
+
+    PostgreSQL uses pgvector ``<=>``; other dialects (SQLite dev/tests) compute
+    the same cosine similarity in Python so behaviour is identical.
+    """
+
+    filters = _structured_filters(
+        category,
+        min_price,
+        max_price,
+        include_wants=include_wants,
     )
-    rows = (await session.execute(stmt)).all()
-    return [(row[0], float(1.0 - row[1])) for row in rows]
+    if supports_pgvector(session):
+        distance = ItemModel.embedding.cosine_distance(vector)
+        stmt = (
+            select(ItemModel, distance.label("distance"))
+            .where(
+                *filters,
+                ItemModel.embedding.is_not(None),
+                # ``min_similarity`` is a cosine floor: distance = 1 - similarity.
+                distance <= 1.0 - min_similarity,
+            )
+            .order_by(distance, ItemModel.id)
+            .limit(limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [(row[0], float(1.0 - row[1])) for row in rows]
+
+    # Portable fallback (SQLite dev/test): same cosine maths, no pgvector.
+    stmt = (
+        select(ItemModel)
+        .where(*filters, ItemModel.embedding.is_not(None))
+        .order_by(ItemModel.id)
+        .limit(max(limit * 20, 500))
+    )
+    candidates = list((await session.execute(stmt)).scalars().all())
+    scored: list[tuple[ItemModel, float]] = []
+    for item in candidates:
+        score = cosine_similarity(vector, item.embedding)
+        if score is not None and score >= min_similarity:
+            scored.append((item, score))
+    scored.sort(key=lambda pair: (-pair[1], pair[0].id))
+    return scored[:limit]
 
 
-def _item_filters(
-    keyword: str | None,
+def _structured_filters(
     category: str | None,
     min_price: float | None,
     max_price: float | None,
+    *,
+    include_wants: bool = False,
 ) -> list[Any]:
-    filters: list[Any] = [ItemModel.is_offer.is_(True), ItemModel.inventory > 0]
-    if keyword:
-        pattern = f"%{keyword.strip()}%"
-        filters.append(or_(ItemModel.name.ilike(pattern), ItemModel.image_path.ilike(pattern)))
+    """Hard filters shared by both retrieval legs (no free-text matching)."""
+
+    # ``inventory > 0`` keeps sold-out listings out; ``is_offer`` defaults to
+    # sale posts only because the assistant searches for something to buy.
+    filters: list[Any] = [ItemModel.inventory > 0]
+    if not include_wants:
+        filters.append(ItemModel.is_offer.is_(True))
     if category:
         pattern = f"%{category.strip()}%"
         filters.append(ItemModel.tags.any(TagModel.name.ilike(pattern)))
@@ -153,6 +223,28 @@ def _item_filters(
         filters.append(ItemModel.price >= min_price)
     if max_price is not None:
         filters.append(ItemModel.price <= max_price)
+    return filters
+
+
+def _item_filters(
+    keyword: str | None,
+    category: str | None,
+    min_price: float | None,
+    max_price: float | None,
+    *,
+    include_wants: bool = False,
+) -> list[Any]:
+    """Lexical-leg filters: structured filters **plus** the explicit keyword."""
+
+    filters = _structured_filters(
+        category,
+        min_price,
+        max_price,
+        include_wants=include_wants,
+    )
+    if keyword:
+        pattern = f"%{keyword.strip()}%"
+        filters.append(or_(ItemModel.name.ilike(pattern), ItemModel.image_path.ilike(pattern)))
     return filters
 
 
@@ -164,11 +256,20 @@ async def search_lexical_hybrid(
     min_price: float | None = None,
     max_price: float | None = None,
     sort_by: str = "relevance",
+    include_wants: bool = False,
     limit: int = 10,
 ) -> list[ItemModel]:
     """Keyword + structured filter leg of hybrid retrieval."""
 
-    stmt = select(ItemModel).where(*_item_filters(keyword, category, min_price, max_price))
+    stmt = select(ItemModel).where(
+        *_item_filters(
+            keyword,
+            category,
+            min_price,
+            max_price,
+            include_wants=include_wants,
+        )
+    )
     if sort_by == "price_asc":
         stmt = stmt.order_by(ItemModel.price.asc(), ItemModel.id.desc())
     elif sort_by == "price_desc":
@@ -190,27 +291,39 @@ async def hybrid_search(
     min_price: float | None = None,
     max_price: float | None = None,
     sort_by: str = "relevance",
+    include_wants: bool = False,
     limit: int = 5,
     pool_size: int = 15,
+    min_similarity: float = DEFAULT_MIN_SIMILARITY,
 ) -> list[HybridHit[ItemModel]]:
     """Run semantic + lexical retrieval and fuse them with RRF.
 
-    ``pool_size`` is the per-retriever candidate depth; it must be larger than
-    ``limit`` so the fusion has enough material to rerank.
+    ``candidate_pool`` is the per-retriever depth; it must be comfortably wider
+    than ``limit`` so the fusion has enough material to rerank without dropping
+    a legitimately relevant vector hit.
+
+    ``keyword`` belongs to the **lexical** leg only.  Forwarding it to the
+    semantic leg is the production bug that produced ``mode=hybrid, hits=0``
+    for a true 0.4916 cosine hit.
     """
 
+    candidate_pool = max(limit * 4, 20, pool_size)
     semantic_items: list[ItemModel] = []
+    top_semantic_sim = 0.0
     if vector is not None:
         semantic_rows = await search_by_text_embedding(
             session,
             vector,
-            limit=max(pool_size, limit),
-            keyword=keyword,
+            limit=candidate_pool,
             category=category,
             min_price=min_price,
             max_price=max_price,
+            include_wants=include_wants,
+            min_similarity=min_similarity,
         )
         semantic_items = [item for item, _score in semantic_rows]
+        if semantic_rows:
+            top_semantic_sim = max(score for _item, score in semantic_rows)
 
     lexical_items = await search_lexical_hybrid(
         session,
@@ -219,10 +332,37 @@ async def hybrid_search(
         min_price=min_price,
         max_price=max_price,
         sort_by=sort_by,
-        limit=max(pool_size, limit),
+        include_wants=include_wants,
+        limit=candidate_pool,
     )
     fused = fuse_ranked(semantic_items, lexical_items, key=lambda item: item.id)
-    return fused[:limit]
+    hits = fused[:limit]
+
+    # One structured line is enough to attribute a bad recall in seconds:
+    # mode / candidate counts / best similarity / the applied noise floor.
+    logger.info(
+        "hybrid retrieval",
+        extra=log_extra(
+            event="hybrid_search",
+            mode="hybrid" if vector is not None else "lexical",
+            semantic_candidates=len(semantic_items),
+            lexical_candidates=len(lexical_items),
+            top_semantic_sim=round(top_semantic_sim, 4),
+            min_similarity=min_similarity,
+            candidate_pool=candidate_pool,
+            hits=len(hits),
+        ),
+    )
+    if vector is not None and not semantic_items:
+        logger.info(
+            "semantic leg had a query vector but no candidate passed its filters",
+            extra=log_extra(
+                event="hybrid_semantic_empty",
+                min_similarity=min_similarity,
+                lexical_candidates=len(lexical_items),
+            ),
+        )
+    return hits
 
 
 async def list_with_image_embedding(session: AsyncSession) -> list[ItemModel]:
@@ -233,8 +373,15 @@ async def list_with_image_embedding(session: AsyncSession) -> list[ItemModel]:
 # --------------------------------------------------------------------------- #
 # Tags
 # --------------------------------------------------------------------------- #
-async def list_tags(session: AsyncSession) -> list[TagModel]:
-    return list((await session.execute(select(TagModel).order_by(TagModel.id))).scalars().all())
+#: Upper bound for the public tag list.  The tag table is user-writable, so an
+#: uncapped ``SELECT *`` grows with every created tag and would eventually ship
+#: the whole table to every anonymous visitor.
+TAG_LIST_LIMIT = 200
+
+
+async def list_tags(session: AsyncSession, *, limit: int = TAG_LIST_LIMIT) -> list[TagModel]:
+    stmt = select(TagModel).order_by(TagModel.id).limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
 
 
 async def get_tag_by_name(session: AsyncSession, name: str) -> TagModel | None:
@@ -276,11 +423,48 @@ async def delete_tag(session: AsyncSession, tag: TagModel) -> None:
 # --------------------------------------------------------------------------- #
 # Favourites
 # --------------------------------------------------------------------------- #
-async def toggle_favourite(session: AsyncSession, item: ItemModel, user_id: int) -> bool:
-    """Return True when the item is now favourited, False when removed."""
+async def favourite_counts(session: AsyncSession, item_ids: Sequence[int]) -> dict[int, int]:
+    """Public favourite totals for a page of listings, in one aggregate query."""
 
-    existing_ids = {user.id for user in item.favourited_by}
-    if user_id in existing_ids:
+    if not item_ids:
+        return {}
+    stmt = (
+        select(favourites.c.item_id, func.count())
+        .where(favourites.c.item_id.in_(list(item_ids)))
+        .group_by(favourites.c.item_id)
+    )
+    rows = (await session.execute(stmt)).all()
+    return {int(item_id): int(count) for item_id, count in rows}
+
+
+async def favourited_item_ids(
+    session: AsyncSession, *, user_id: int, item_ids: Sequence[int]
+) -> set[int]:
+    """Subset of ``item_ids`` the given user has favourited (one query)."""
+
+    if not item_ids:
+        return set()
+    stmt = select(favourites.c.item_id).where(
+        favourites.c.user_id == user_id,
+        favourites.c.item_id.in_(list(item_ids)),
+    )
+    return {int(item_id) for item_id in (await session.execute(stmt)).scalars()}
+
+
+async def toggle_favourite(session: AsyncSession, item: ItemModel, user_id: int) -> bool:
+    """Return True when the item is now favourited, False when removed.
+
+    The membership check is a primary-key lookup against the association table
+    instead of materialising ``item.favourited_by`` (which is ``noload`` now and
+    would silently look empty).
+    """
+
+    existing = await session.scalar(
+        select(favourites.c.user_id)
+        .where(favourites.c.user_id == user_id, favourites.c.item_id == item.id)
+        .limit(1)
+    )
+    if existing is not None:
         await session.execute(
             delete(favourites).where(
                 favourites.c.user_id == user_id,
@@ -288,11 +472,9 @@ async def toggle_favourite(session: AsyncSession, item: ItemModel, user_id: int)
             )
         )
         await session.commit()
-        await session.refresh(item, attribute_names=["favourited_by"])
         return False
     await session.execute(favourites.insert().values(user_id=user_id, item_id=item.id))
     await session.commit()
-    await session.refresh(item, attribute_names=["favourited_by"])
     return True
 
 
@@ -302,6 +484,8 @@ __all__ = [
     "decrement_stock",
     "delete_item",
     "delete_tag",
+    "favourite_counts",
+    "favourited_item_ids",
     "get_by_id",
     "get_tag_by_id",
     "get_tag_by_name",

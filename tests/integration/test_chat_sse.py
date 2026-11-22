@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+
 import pytest
 from httpx import AsyncClient
 from src.app.modules.chat.service import ChatDeps, ChatService
@@ -9,6 +12,29 @@ from src.app.shared.deps import get_chat_service
 from tests.conftest import FakeAgentRuntime
 
 SSE_HEADERS = {"Accept": "text/event-stream"}
+
+
+def _frames(body: str) -> list[tuple[str | None, str, dict]]:
+    """Parse SSE frames into ``(id, event, data)`` tuples."""
+
+    parsed: list[tuple[str | None, str, dict]] = []
+    for block in body.split("\n\n"):
+        lines = [line for line in block.splitlines() if line]
+        if not lines:
+            continue
+        event_id: str | None = None
+        event = "message"
+        data: dict | None = None
+        for line in lines:
+            if line.startswith("id: "):
+                event_id = line[4:]
+            elif line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: "):
+                data = json.loads(line[6:])
+        if data is not None:
+            parsed.append((event_id, event, data))
+    return parsed
 
 
 def _override_service(app, runtime: FakeAgentRuntime) -> None:
@@ -78,6 +104,124 @@ async def test_same_idempotency_key_replays_instead_of_calling_llm(
     assert first.status_code == 200 and second.status_code == 200
     assert fake_runtime.calls == 1
     assert "我是闲小宝" in second.text
+
+
+@pytest.mark.asyncio
+async def test_idempotent_retry_returns_only_a_replayed_done_frame(
+    client: AsyncClient, fake_runtime: FakeAgentRuntime, auth_headers: dict[str, str]
+) -> None:
+    headers = {
+        **auth_headers,
+        **SSE_HEADERS,
+        "X-Idempotency-Key": "msg-replay",
+        "X-Thread-ID": "u1:replay",
+    }
+    await client.post("/items/ai/agent/stream", json={"message": "在吗"}, headers=headers)
+    # The stream returns on the buffered ``done`` frame; the worker finalises
+    # the idempotency record just after it, so wait for the cache to settle.
+    await asyncio.sleep(0.1)
+    retry = await client.post("/items/ai/agent/stream", json={"message": "在吗"}, headers=headers)
+
+    frames = _frames(retry.text)
+    assert [event for _id, event, _data in frames] == ["done"]
+    assert frames[0][2]["replayed"] is True
+    assert frames[0][2]["reply"] == "你好，我是闲小宝"
+    assert fake_runtime.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_last_event_id_replays_only_the_missing_tail(
+    client: AsyncClient, fake_runtime: FakeAgentRuntime, auth_headers: dict[str, str]
+) -> None:
+    headers = {
+        **auth_headers,
+        **SSE_HEADERS,
+        "X-Idempotency-Key": "msg-resume",
+        "X-Thread-ID": "u1:resume",
+    }
+    first = await client.post(
+        "/items/ai/agent/stream", json={"message": "讲个故事"}, headers=headers
+    )
+    first_frames = _frames(first.text)
+    tokens = [(event_id, event, data) for event_id, event, data in first_frames if event == "token"]
+    assert len(tokens) == 3
+
+    resumed = await client.post(
+        "/items/ai/agent/stream",
+        json={"message": "讲个故事"},
+        headers={**headers, "Last-Event-ID": tokens[0][0] or ""},
+    )
+    frames = _frames(resumed.text)
+    assert [event for _id, event, _data in frames] == ["token", "token", "done"]
+    assert [data.get("content") for _id, event, data in frames if event == "token"] == [
+        "，",
+        "我是闲小宝",
+    ]
+    assert fake_runtime.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cursor_past_the_end_falls_back_to_the_cached_done(
+    client: AsyncClient, fake_runtime: FakeAgentRuntime, auth_headers: dict[str, str]
+) -> None:
+    headers = {
+        **auth_headers,
+        **SSE_HEADERS,
+        "X-Idempotency-Key": "msg-past-end",
+        "X-Thread-ID": "u1:past-end",
+    }
+    await client.post("/items/ai/agent/stream", json={"message": "在吗"}, headers=headers)
+    resumed = await client.post(
+        "/items/ai/agent/stream",
+        json={"message": "在吗"},
+        headers={**headers, "Last-Event-ID": "999999-0"},
+    )
+
+    frames = _frames(resumed.text)
+    assert [event for _id, event, _data in frames] == ["done"]
+    assert frames[0][2]["replayed"] is True
+    assert frames[0][2]["reply"] == "你好，我是闲小宝"
+    assert fake_runtime.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_new_turn_on_the_same_thread_does_not_replay_the_previous_run(
+    client: AsyncClient, fake_runtime: FakeAgentRuntime, auth_headers: dict[str, str]
+) -> None:
+    thread = "u1:multi-turn"
+    first = await client.post(
+        "/items/ai/agent/stream",
+        json={"message": "第一轮"},
+        headers={
+            **auth_headers,
+            **SSE_HEADERS,
+            "X-Idempotency-Key": "turn-1",
+            "X-Thread-ID": thread,
+        },
+    )
+    assert "我是闲小宝" in first.text
+
+    # The stream ends when ``done`` is buffered; the worker releases the thread
+    # lock a moment later, so give finalisation a beat before the next turn.
+    await asyncio.sleep(0.1)
+    fake_runtime.tokens = ["第二", "轮"]
+    second = await client.post(
+        "/items/ai/agent/stream",
+        json={"message": "第二轮"},
+        headers={
+            **auth_headers,
+            **SSE_HEADERS,
+            "X-Idempotency-Key": "turn-2",
+            "X-Thread-ID": thread,
+        },
+    )
+    frames = _frames(second.text)
+    assert [event for _id, event, _data in frames] == ["token", "token", "done"]
+    assert [data.get("content") for _id, event, data in frames if event == "token"] == [
+        "第二",
+        "轮",
+    ]
+    assert "我是闲小宝" not in second.text
 
 
 @pytest.mark.asyncio

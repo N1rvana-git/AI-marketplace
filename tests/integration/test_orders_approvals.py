@@ -8,9 +8,11 @@ import pytest
 from httpx import AsyncClient
 from src.app.core.exceptions import ApprovalRequiredError, BusinessRuleViolation, OutOfStockError
 from src.app.modules.chat import approvals
+from src.app.modules.chat.models import AgentApproval
 from src.app.modules.orders import repository as orders_repository
 from src.app.modules.orders import service as orders_service
 from src.app.modules.users import repository as users_repository
+from src.app.modules.users.models import UserModel
 from tests.conftest import create_listing
 
 
@@ -111,15 +113,98 @@ async def test_approval_threshold_blocks_large_orders_at_service_level(
                 item_id=created["id"],
                 buyer=buyer,
                 settings=container.settings,
+                address="上海市浦东新区联调路 1 号",
                 require_approval=True,
             )
     details = excinfo.value.details
     assert details["amount"] == 1500.0
     assert details["threshold"] == container.settings.AGENT_APPROVAL_THRESHOLD
+    assert details["item_name"] == created["name"]
+    assert details["quantity"] == 1
+    assert details["unit_price"] == 1500.0
+    assert details["address"] == "上海市浦东新区联调路 1 号"
 
     # Nothing was reserved while waiting for approval.
     item = await client.get(f"/items/{created['id']}")
     assert item.json()["inventory"] == 3
+
+
+@pytest.mark.asyncio
+async def test_approval_payload_contract_and_read_consistency(
+    client: AsyncClient,
+    started_app,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    created = await create_listing(client, auth_headers, price=1500.0, inventory=3)
+    container = started_app.state.container
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        with pytest.raises(ApprovalRequiredError) as excinfo:
+            await orders_service.purchase(
+                session,
+                item_id=created["id"],
+                buyer=buyer,
+                settings=container.settings,
+                address="上海市浦东新区联调路 1 号",
+                require_approval=True,
+            )
+        approval = await approvals.request_approval(
+            session,
+            thread_id="u2:contract",
+            user_id=buyer.id,
+            action="create_order",
+            payload=excinfo.value.details,
+            reason="超过自动授权额度",
+            settings=container.settings,
+        )
+
+    status = await client.get("/items/ai/threads/u2:contract/status", headers=second_user_headers)
+    pending = await client.get("/items/ai/approvals", headers=second_user_headers)
+
+    status_item = next(
+        item for item in status.json()["pending_approvals"] if item["approval_id"] == approval.id
+    )
+    list_item = next(item for item in pending.json() if item["approval_id"] == approval.id)
+    # Both read endpoints must expose the exact same serialized record.
+    assert status_item == list_item
+    for field in ("item_name", "quantity", "unit_price", "amount", "threshold", "address"):
+        assert field in status_item["payload"]
+    assert status_item["payload"]["item_name"] == created["name"]
+    # Naive SQLite datetimes are normalised to UTC; JS can parse the offset.
+    assert status_item["expires_at"].endswith("+00:00")
+    assert status_item["created_at"].endswith("+00:00")
+
+    rejected = await client.post(
+        "/items/ai/threads/u2:contract/resume",
+        json={"approved": False, "approval_id": approval.id},
+        headers=second_user_headers,
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["status"] == "rejected"
+
+    # A second decision gets a 409 carrying the id/status the UI needs to mark
+    # the card invalid, and both read endpoints immediately agree it is gone.
+    conflict = await client.post(
+        "/items/ai/threads/u2:contract/resume",
+        json={"approved": True, "approval_id": approval.id},
+        headers=second_user_headers,
+    )
+    assert conflict.status_code == 409
+    details = conflict.json()["error"]["details"]
+    assert details["approval_id"] == approval.id
+    assert details["status"] == "rejected"
+
+    status_after = await client.get(
+        "/items/ai/threads/u2:contract/status", headers=second_user_headers
+    )
+    pending_after = await client.get("/items/ai/approvals", headers=second_user_headers)
+    assert status_after.json()["is_interrupted"] is False
+    assert all(
+        item["approval_id"] != approval.id for item in status_after.json()["pending_approvals"]
+    )
+    assert all(item["approval_id"] != approval.id for item in pending_after.json())
 
 
 @pytest.mark.asyncio
@@ -225,6 +310,204 @@ async def test_expired_approvals_are_closed(
         headers=second_user_headers,
     )
     assert resume.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_approved_resume_marks_failed_when_stock_ran_out(
+    client: AsyncClient,
+    started_app,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    """The approval and the purchase are one unit of work.
+
+    A row must never stay ``approved`` with no order when the stock disappeared
+    while the card was waiting; it has to become ``failed`` with the reason
+    recorded and no order created for the approving buyer.
+    """
+
+    created = await create_listing(client, auth_headers, price=1500.0, inventory=1)
+    container = started_app.state.container
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        buyer_id = buyer.id
+        with pytest.raises(ApprovalRequiredError) as excinfo:
+            await orders_service.purchase(
+                session,
+                item_id=created["id"],
+                buyer=buyer,
+                settings=container.settings,
+                address="上海市浦东新区联调路 1 号",
+                require_approval=True,
+            )
+        approval = await approvals.request_approval(
+            session,
+            thread_id="u2:out-of-stock",
+            user_id=buyer.id,
+            action="create_order",
+            payload=excinfo.value.details,
+            reason="超过自动授权额度",
+            settings=container.settings,
+        )
+        approval_id = approval.id
+
+    # Another buyer takes the last unit while the approval is pending.  The
+    # purchase goes through the same service the HTTP endpoint uses, but from
+    # its own session: the in-memory SQLite test database shares one connection
+    # across sessions, so an immediately preceding HTTP request's teardown
+    # could otherwise roll back this transaction.
+    async with container.database.session() as session:
+        competitor = UserModel(
+            username="buyer3",
+            email="buyer3@example.com",
+            age=18,
+            hashed_password="x",
+            role="user",
+        )
+        session.add(competitor)
+        await session.commit()
+        await session.refresh(competitor)
+        await orders_service.purchase(
+            session,
+            item_id=created["id"],
+            buyer=competitor,
+            settings=container.settings,
+            quantity=1,
+        )
+
+    resume = await client.post(
+        "/items/ai/threads/u2:out-of-stock/resume",
+        json={"approved": True, "approval_id": approval_id},
+        headers=second_user_headers,
+    )
+    assert resume.status_code == 400, resume.text
+    error = resume.json()["error"]
+    assert error["code"] == "OUT_OF_STOCK"
+    assert error["details"]["approval_id"] == approval_id
+    assert error["details"]["status"] == "failed"
+
+    async with container.database.session() as session:
+        row = await session.get(AgentApproval, approval_id)
+        assert row is not None
+        assert row.status == "failed"
+        assert row.resolved_order_id is None
+        assert row.decision_comment and "库存" in row.decision_comment
+        # The approving buyer got no order; only the competing buyer's exists.
+        assert await orders_repository.list_by_buyer(session, buyer_id) == []
+        assert await orders_repository.count_for_item(session, created["id"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_approval_is_replaced_by_a_new_pending_row(
+    client: AsyncClient,
+    started_app,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    """Rejected history must never be replayed as an active approval card."""
+
+    created = await create_listing(client, auth_headers, price=1500.0, inventory=2)
+    container = started_app.state.container
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        buyer_id = buyer.id
+
+    payload = {
+        "item_id": created["id"],
+        "item_name": created["name"],
+        "quantity": 1,
+        "unit_price": 1500.0,
+        "amount": 1500.0,
+        "threshold": container.settings.AGENT_APPROVAL_THRESHOLD,
+        "address": "上海市浦东新区联调路 1 号",
+    }
+
+    async def request_again() -> AgentApproval:
+        async with container.database.session() as session:
+            return await approvals.request_approval(
+                session,
+                thread_id="u2:ghost",
+                user_id=buyer_id,
+                action="create_order",
+                payload=dict(payload),
+                reason="超过自动授权额度",
+                settings=container.settings,
+            )
+
+    first = await request_again()
+    reused = await request_again()
+    assert reused.id == first.id
+    assert reused.status == "pending"
+
+    rejected = await client.post(
+        "/items/ai/threads/u2:ghost/resume",
+        json={"approved": False, "approval_id": first.id},
+        headers=second_user_headers,
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["status"] == "rejected"
+
+    fresh = await request_again()
+    assert fresh.id != first.id
+    assert fresh.status == "pending"
+    assert fresh.idempotency_key != first.idempotency_key
+
+    async with container.database.session() as session:
+        old = await session.get(AgentApproval, first.id)
+        assert old is not None
+        assert old.status == "rejected"
+        pending = await approvals.list_pending(session, "u2:ghost", user_id=buyer_id)
+        assert [item.id for item in pending] == [fresh.id]
+
+
+@pytest.mark.asyncio
+async def test_expired_pending_approval_is_closed_before_being_replaced(
+    client: AsyncClient,
+    started_app,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    created = await create_listing(client, auth_headers, price=1500.0)
+    container = started_app.state.container
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        buyer_id = buyer.id
+
+    payload = {"item_id": created["id"], "quantity": 1, "address": "上海市浦东新区联调路 1 号"}
+
+    async with container.database.session() as session:
+        first = await approvals.request_approval(
+            session,
+            thread_id="u2:expired-pending",
+            user_id=buyer_id,
+            action="create_order",
+            payload=dict(payload),
+            reason="超过自动授权额度",
+            settings=container.settings,
+        )
+        first_id = first.id
+        first.expires_at = datetime.now(UTC) - timedelta(hours=1)
+        await session.commit()
+
+    async with container.database.session() as session:
+        fresh = await approvals.request_approval(
+            session,
+            thread_id="u2:expired-pending",
+            user_id=buyer_id,
+            action="create_order",
+            payload=dict(payload),
+            reason="超过自动授权额度",
+            settings=container.settings,
+        )
+        assert fresh.id != first_id
+        assert fresh.status == "pending"
+
+        old = await session.get(AgentApproval, first_id)
+        assert old is not None
+        assert old.status == "expired"
 
 
 @pytest.mark.asyncio

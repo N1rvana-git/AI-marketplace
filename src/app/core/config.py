@@ -43,7 +43,12 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
-        env_file_encoding="utf-8",
+        # "utf-8-sig" tolerates the UTF-8 BOM that Windows editors like to add.
+        # With plain "utf-8" the BOM becomes part of the *first* key name
+        # ("\ufeffDATABASE_URL"), python-dotenv silently reports no such key and
+        # the app falls back to the SQLite default while every other key is read
+        # normally - a very hard-to-spot misconfiguration.
+        env_file_encoding="utf-8-sig",
         extra="ignore",  # legacy keys (API_KEy, ...) must not break start-up
         case_sensitive=False,
     )
@@ -135,12 +140,30 @@ class Settings(BaseSettings):
     )
     EMBEDDING_DIMENSION: int = Field(default=1024, ge=1)
     EMBEDDING_ENABLED: bool = True
+    # Embeddings are on the critical path of an interactive search; they get a
+    # much shorter budget than a chat completion and are never retried on a
+    # deterministic 4xx.  A memory circuit breaker stops a 50-stream retry storm
+    # from hammering a rejecting provider.
+    EMBEDDING_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    EMBEDDING_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+    EMBEDDING_CIRCUIT_FAILURE_THRESHOLD: int = Field(default=3, ge=1, le=100)
+    EMBEDDING_CIRCUIT_COOLDOWN_SECONDS: float = Field(default=60.0, gt=0)
+    # Cosine-similarity floor applied *after* semantic recall.  bge-m3 cross-word
+    # similarity for a relevant query sits around 0.42-0.58, so 0.35 drops the
+    # random-noise tail (~0.15) without discarding a genuine 0.4916 hit.
+    EMBEDDING_MIN_SIMILARITY: float = Field(default=0.35, ge=0.0, le=1.0)
+    POLICY_MIN_SIMILARITY: float = Field(default=0.35, ge=0.0, le=1.0)
 
     # -------------------------------------------------------------- agent
     AGENT_RUNTIME: Literal["native", "langgraph"] = "native"
     AGENT_MAX_STEPS: int = Field(default=6, ge=1, le=20)
     AGENT_APPROVAL_THRESHOLD: float = Field(default=1000.0, ge=0)
     AGENT_APPROVAL_TTL_HOURS: int = Field(default=24, ge=1)
+    #: An approval may sit in ``executing`` for at most this long before the
+    #: periodic reconciler treats the worker as crashed.  It is a *start execution*
+    #: timestamp guard, not an approval TTL: the reconciler never marks such a row
+    #: ``failed`` before checking whether the purchase was already committed.
+    AGENT_APPROVAL_EXECUTING_STALE_SECONDS: int = Field(default=120, ge=5, le=3600)
     AGENT_CONTEXT_MESSAGES: int = Field(default=8, ge=1, le=100)
     AGENT_MEMORY_ENABLED: bool = True
     AGENT_MEMORY_LOOKBACK: int = Field(default=24, ge=2, le=200)
@@ -175,6 +198,11 @@ class Settings(BaseSettings):
     PUBLIC_BASE_URL: str = ""
     VISION_ENABLED: bool = True
     VISION_MODEL: str = "OFA-Sys/chinese-clip-vit-base-patch16"
+    #: HuggingFace revision (branch, tag or 40-char commit SHA) the model is
+    #: loaded from.  Pin a commit SHA in production: a floating ref means an
+    #: upstream account compromise silently changes the PyTorch weights and the
+    #: model code that execute in-process (bandit B615 / supply-chain risk).
+    VISION_MODEL_REVISION: str = "main"
     VISION_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
 
     # ---------------------------------------------------------- middleware
@@ -255,6 +283,27 @@ class Settings(BaseSettings):
             )
         if self.ENVIRONMENT not in {"development", "test"} and self.TASKS_EAGER:
             raise ValueError("TASKS_EAGER is only allowed in development/test")
+        # The upload cap must never be tighter than the generic body cap: the
+        # image endpoints are allowed MAX_UPLOAD_BYTES where JSON is capped at
+        # MAX_REQUEST_BYTES, so an inverted pair would silently 413 every photo
+        # (the 1 MiB-walls-off-10 MiB deadlock) instead of failing loudly here.
+        if self.MAX_UPLOAD_BYTES < self.MAX_REQUEST_BYTES:
+            raise ValueError(
+                "MAX_UPLOAD_BYTES must be >= MAX_REQUEST_BYTES "
+                f"(got {self.MAX_UPLOAD_BYTES} < {self.MAX_REQUEST_BYTES})"
+            )
+        # The approval reconciler may only reclaim an ``executing`` row *after*
+        # the database's own statement timeout has fired; otherwise it can decide
+        # a live worker's transaction died while PostgreSQL is still running it,
+        # and the fencing CAS would reject a purchase that actually succeeded.
+        statement_timeout_seconds = self.DB_STATEMENT_TIMEOUT_MS / 1000
+        if statement_timeout_seconds >= self.AGENT_APPROVAL_EXECUTING_STALE_SECONDS:
+            raise ValueError(
+                "AGENT_APPROVAL_EXECUTING_STALE_SECONDS must be greater than "
+                "DB_STATEMENT_TIMEOUT_MS/1000 "
+                f"({self.AGENT_APPROVAL_EXECUTING_STALE_SECONDS} <= "
+                f"{statement_timeout_seconds:g})"
+            )
         return self
 
     # ------------------------------------------------------------ helpers

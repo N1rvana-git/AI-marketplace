@@ -165,6 +165,54 @@ async def test_favourite_toggle(client: AsyncClient, auth_headers: dict[str, str
 
 
 @pytest.mark.asyncio
+async def test_item_reads_expose_favourite_state(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    created = await create_listing(client, auth_headers)
+
+    anonymous = (await client.get("/items")).json()["items"][0]
+    assert anonymous["favorited"] is False
+    assert anonymous["favourited_count"] == 0
+
+    favourited = await client.post(f"/items/{created['id']}/favorite", headers=second_user_headers)
+    assert favourited.json()["favourited_count"] == 1
+
+    owner_view = (await client.get("/items", headers=auth_headers)).json()["items"][0]
+    assert owner_view["favorited"] is False
+    assert owner_view["favourited_count"] == 1
+
+    fan_view = (await client.get(f"/items/{created['id']}", headers=second_user_headers)).json()
+    assert fan_view["favorited"] is True
+    assert fan_view["favourited_count"] == 1
+
+    anonymous = (await client.get("/items")).json()["items"][0]
+    assert anonymous["favorited"] is False
+    assert anonymous["favourited_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tag_filter_uses_membership_not_search_text(
+    client: AsyncClient, auth_headers: dict[str, str]
+) -> None:
+    tag = await client.post("/items/tags", json={"name": "数码"}, headers=auth_headers)
+    tag_id = tag.json()["id"]
+    tagged = await create_listing(client, auth_headers, name="九成新键盘", tag_ids=[tag_id])
+    await create_listing(client, auth_headers, name="冬季羽绒服")
+
+    filtered = await client.get("/items", params={"tag_id": tag_id})
+    body = filtered.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == tagged["id"]
+
+    # ``search`` remains a name/image-path keyword search, so the tag name alone
+    # still matches nothing here (the reason ``tag_id`` exists).
+    searched = await client.get("/items", params={"search": "数码"})
+    assert searched.json()["total"] == 0
+
+
+@pytest.mark.asyncio
 async def test_image_upload_uses_generated_filename(
     client: AsyncClient, auth_headers: dict[str, str]
 ) -> None:
@@ -212,6 +260,24 @@ async def test_text_search_falls_back_to_lexical(
     assert body["mode"] == "lexical"
     assert [item["name"] for item in body["data"]] == ["罗技机械键盘"]
     assert body["data"][0]["match_reason"] == "lexical"
+    assert body["data"][0]["favorited"] is False
+    assert body["data"][0]["favourited_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_text_search_can_include_wanted_posts(
+    client: AsyncClient, auth_headers: dict[str, str]
+) -> None:
+    await create_listing(client, auth_headers, name="机械键盘", price=200)
+    await create_listing(client, auth_headers, name="求购机械键盘", price=100, is_offer=False)
+
+    sale_only = await client.post("/items/search-by-text", json={"query_text": "键盘"})
+    assert [item["name"] for item in sale_only.json()["data"]] == ["机械键盘"]
+
+    both = await client.post(
+        "/items/search-by-text", json={"query_text": "键盘", "include_wants": True}
+    )
+    assert {item["name"] for item in both.json()["data"]} == {"机械键盘", "求购机械键盘"}
 
 
 @pytest.mark.asyncio

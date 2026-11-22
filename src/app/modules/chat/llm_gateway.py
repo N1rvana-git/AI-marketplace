@@ -16,7 +16,9 @@ which gives us exactly the controls the PDF asks for:
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import re
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -61,6 +63,173 @@ class StreamEvent:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, Any] | None = None
     error: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# DeepSeek DSML tool-call markup (provider fallback)
+# --------------------------------------------------------------------------- #
+# Some OpenAI-compatible providers (notably DeepSeek web/harness builds) put
+# tool calls in ``delta.content`` instead of ``delta.tool_calls``, wrapped in a
+# proprietary DSML grammar:
+#
+#   <｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="search_items">
+#     <｜｜DSML｜｜ parameter name="query" string="true">键盘</｜｜DSML｜｜ parameter>
+#   </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>
+#
+# Without this fallback the markup is streamed to the user verbatim and the
+# tool never runs.  The parser accepts single- and double-pipe variants because
+# different harness versions emit both.
+_DSML_PIPE = r"[｜|]{1,2}"
+_DSML_CALLS_OPEN = re.compile(
+    rf"<{_DSML_PIPE}DSML{_DSML_PIPE}\s*(?:tool_calls|function_calls|calls)\s*>",
+    re.IGNORECASE,
+)
+_DSML_CALLS_CLOSE = re.compile(
+    rf"</{_DSML_PIPE}DSML{_DSML_PIPE}\s*(?:tool_calls|function_calls|calls)\s*>",
+    re.IGNORECASE,
+)
+_DSML_INVOKE = re.compile(
+    rf"<{_DSML_PIPE}DSML{_DSML_PIPE}\s*invoke\s+name=\"([^\"]+)\"[^>]*>(.*?)"
+    rf"</{_DSML_PIPE}DSML{_DSML_PIPE}\s*invoke\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_PARAMETER = re.compile(
+    rf"<{_DSML_PIPE}DSML{_DSML_PIPE}\s*parameter\s+name=\"([^\"]+)\"([^>]*)>(.*?)"
+    rf"</{_DSML_PIPE}DSML{_DSML_PIPE}\s*parameter\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_NON_STRING = re.compile(r"string\s*=\s*[\"']?false", re.IGNORECASE)
+_DSML_START_WORDS = ("DSML", "DSMLCALLS", "DSMLTOOLCALLS", "DSMLFUNCTIONCALLS")
+
+
+def _partial_dsml_start(text: str) -> int | None:
+    """Index of a trailing fragment that may still become a DSML opening tag."""
+
+    index = text.rfind("<")
+    if index < 0:
+        return None
+    compact = re.sub(r"[｜|\s]", "", text[index + 1 :]).upper()
+    if not compact or any(word.startswith(compact) for word in _DSML_START_WORDS):
+        return index
+    return None
+
+
+def _parse_dsml_calls(block: str) -> list[tuple[str, str]]:
+    """Return ``(tool_name, arguments_json)`` pairs from one DSML block."""
+
+    parsed: list[tuple[str, str]] = []
+    for invoke in _DSML_INVOKE.finditer(block):
+        name = html.unescape(invoke.group(1)).strip()
+        if not name:
+            continue
+        arguments: dict[str, Any] = {}
+        for parameter in _DSML_PARAMETER.finditer(invoke.group(2)):
+            key = html.unescape(parameter.group(1)).strip()
+            raw = html.unescape(parameter.group(3))
+            if _DSML_NON_STRING.search(parameter.group(2)):
+                try:
+                    arguments[key] = json.loads(raw)
+                except json.JSONDecodeError:
+                    arguments[key] = raw
+            else:
+                arguments[key] = raw
+        parsed.append((name, json.dumps(arguments, ensure_ascii=False, default=str)))
+    return parsed
+
+
+class _DsmlStreamFilter:
+    """Strip DSML markup from streamed text and collect the embedded calls.
+
+    Text is emitted as soon as it cannot be part of a DSML marker; once an
+    opening ``calls`` tag is seen the whole block is buffered until its closing
+    tag, so partially arrived markers never leak to the browser.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._block = ""
+        self._inside_calls = False
+        self.calls: list[ToolCall] = []
+
+    def feed(self, text: str) -> str:
+        self._pending += text
+        output: list[str] = []
+        while True:
+            if not self._inside_calls:
+                opening = _DSML_CALLS_OPEN.search(self._pending)
+                if opening is not None:
+                    output.append(self._pending[: opening.start()])
+                    self._pending = self._pending[opening.end() :]
+                    self._block = ""
+                    self._inside_calls = True
+                    continue
+                hold = _partial_dsml_start(self._pending)
+                if hold is not None:
+                    output.append(self._pending[:hold])
+                    self._pending = self._pending[hold:]
+                else:
+                    output.append(self._pending)
+                    self._pending = ""
+                break
+
+            # The closing tag can itself be split across *many* chunks (down to
+            # one character per SSE delta).  It must therefore be searched in
+            # the whole buffered block, not only in the freshly arrived
+            # fragment - a fragment never contains a complete tag, so the old
+            # code buffered the block forever and dropped the trailing answer.
+            self._block += self._pending
+            self._pending = ""
+            closing = _DSML_CALLS_CLOSE.search(self._block)
+            if closing is None:
+                break
+            block = self._block[: closing.start()]
+            self._pending = self._block[closing.end() :]
+            self._block = ""
+            self._inside_calls = False
+            self._append_calls(block)
+            # Text (or another call block) after the close tag is normal output.
+            continue
+
+        return "".join(output)
+
+    def finish(self) -> str:
+        """Flush safe text; drop an unterminated DSML block (never leak it)."""
+
+        leftover = self._block + self._pending if self._inside_calls else self._pending
+        if "DSML" in leftover.upper():
+            # A truncated block can still contain complete invoke elements.
+            self._append_calls(leftover)
+            logger.warning("dropped unterminated DSML markup (%d chars)", len(leftover))
+            return ""
+        if self._inside_calls:
+            return ""
+        if _partial_dsml_start(leftover) is not None:
+            return ""
+        return leftover
+
+    def _append_calls(self, block: str) -> None:
+        for name, arguments in _parse_dsml_calls(block):
+            self.calls.append(
+                ToolCall(
+                    id=f"call_dsml_{len(self.calls)}",
+                    name=name,
+                    arguments=arguments,
+                )
+            )
+
+
+def parse_dsml_tool_calls(text: str) -> tuple[str, list[ToolCall]]:
+    """Extract DSML calls from a complete (non-streamed) assistant message.
+
+    Used by runtimes that receive the whole message instead of SSE deltas.
+    Returns the text with markup removed plus the calls in order.
+    """
+
+    if "DSML" not in text.upper():
+        return text, []
+    stream_filter = _DsmlStreamFilter()
+    safe_text = stream_filter.feed(text) + stream_filter.finish()
+    return safe_text, stream_filter.calls
 
 
 class LLMGateway:
@@ -169,6 +338,7 @@ class LLMGateway:
         usage: dict[str, Any] | None = None
         emitted_text = False
         finish_reason: str | None = None
+        dsml = _DsmlStreamFilter()
 
         async for line in response.aiter_lines():
             if cancel_event is not None and cancel_event.is_set():
@@ -193,8 +363,10 @@ class LLMGateway:
             delta = choices[0].get("delta") or {}
             content = delta.get("content")
             if content:
-                emitted_text = True
-                yield StreamEvent(type="text", text=content)
+                safe_text = dsml.feed(str(content))
+                if safe_text:
+                    emitted_text = True
+                    yield StreamEvent(type="text", text=safe_text)
             for call in delta.get("tool_calls") or []:
                 index = int(call.get("index", 0))
                 slot = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
@@ -206,21 +378,29 @@ class LLMGateway:
                 if function.get("arguments"):
                     slot["arguments"] += function["arguments"]
 
-        if tool_calls:
-            yield StreamEvent(
-                type="tool_calls",
-                tool_calls=[
-                    ToolCall(
-                        id=slot["id"] or f"call_{index}",
-                        name=slot["name"],
-                        arguments=slot["arguments"] or "{}",
-                    )
-                    for index, slot in sorted(tool_calls.items())
-                ],
+        tail = dsml.finish()
+        if tail:
+            emitted_text = True
+            yield StreamEvent(type="text", text=tail)
+
+        aggregated = [
+            ToolCall(
+                id=slot["id"] or f"call_{index}",
+                name=slot["name"],
+                arguments=slot["arguments"] or "{}",
             )
+            for index, slot in sorted(tool_calls.items())
+        ]
+        if not aggregated:
+            # Text-borne DSML is a fallback for providers that do not populate
+            # ``delta.tool_calls``.  When the provider already sent structured
+            # calls, a textual copy would execute the same tool twice.
+            aggregated.extend(dsml.calls)
+        if aggregated:
+            yield StreamEvent(type="tool_calls", tool_calls=aggregated)
         if usage:
             yield StreamEvent(type="usage", usage=usage)
-        if not emitted_text and not tool_calls:
+        if not emitted_text and not aggregated:
             yield StreamEvent(type="done", error=str(finish_reason or ""))
 
 
@@ -231,4 +411,10 @@ def healthcheck(gateway: LLMGateway) -> None:
         raise DependencyUnavailableError("LLM gateway is not configured")
 
 
-__all__ = ["LLMGateway", "StreamEvent", "ToolCall", "healthcheck"]
+__all__ = [
+    "LLMGateway",
+    "StreamEvent",
+    "ToolCall",
+    "healthcheck",
+    "parse_dsml_tool_calls",
+]

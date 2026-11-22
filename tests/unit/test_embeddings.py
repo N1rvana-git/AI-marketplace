@@ -106,7 +106,7 @@ async def test_upstream_errors_are_mapped() -> None:
         (FakeResponse(200, {"unexpected": []}), "Malformed"),
     ):
         client = FakeClient([response])
-        embeddings = EmbeddingClient(_settings(LLM_MAX_RETRIES=1), FakePool(client))
+        embeddings = EmbeddingClient(_settings(EMBEDDING_MAX_RETRIES=0), FakePool(client))
         with pytest.raises(DependencyUnavailableError, match=message):
             await embeddings.embed("hello")
 
@@ -114,7 +114,7 @@ async def test_upstream_errors_are_mapped() -> None:
 @pytest.mark.asyncio
 async def test_retry_then_gives_up_with_a_mapped_error() -> None:
     client = FakeClient([FakeResponse(429, text="busy"), FakeResponse(429, text="busy")])
-    embeddings = EmbeddingClient(_settings(LLM_MAX_RETRIES=2), FakePool(client))
+    embeddings = EmbeddingClient(_settings(EMBEDDING_MAX_RETRIES=1), FakePool(client))
 
     with pytest.raises(DependencyUnavailableError, match="throttling"):
         await embeddings.embed("hello")

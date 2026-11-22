@@ -121,13 +121,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=[
             "Authorization",
             "Content-Type",
+            "Accept",
             "X-Idempotency-Key",
             "X-Thread-ID",
             "Last-Event-ID",
             "X-Request-ID",
             "X-Trace-ID",
         ],
-        expose_headers=["X-Trace-ID", "X-Request-ID", "X-Idempotency-Key", "X-Thread-ID"],
+        expose_headers=[
+            "X-Trace-ID",
+            "X-Request-ID",
+            "X-Idempotency-Key",
+            "X-Thread-ID",
+            # Cross-origin JS can only read a header that is explicitly exposed;
+            # without this, ``ApiError.retryAfter`` is always null in the browser.
+            "Retry-After",
+        ],
         max_age=600,
     )
     app.add_middleware(BodySizeLimitMiddleware, settings=settings)
@@ -150,8 +159,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/version", include_in_schema=False)
-    async def read_version() -> dict[str, str]:
-        return settings.public_dict()  # type: ignore[return-value]
+    async def read_version() -> dict[str, object]:
+        # ``public_dict`` contains booleans (and a nested string map); typing it
+        # as ``dict[str, str]`` made FastAPI validate the response against the
+        # wrong schema and raise ``ResponseValidationError`` -> HTTP 500.
+        return settings.public_dict()
 
     return app
 

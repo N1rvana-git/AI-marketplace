@@ -8,6 +8,13 @@
 
 services:
   db:
+    # PostgreSQL 16 + pgvector.  The major version is part of the data format:
+    # a `pgdata` volume initialized by an older major (e.g. the pg15 image used
+    # by the pre-0.2.0 compose file) makes this container crash-loop with
+    #   FATAL: database files are incompatible with server
+    # and the healthcheck can never pass.  On such an upgrade either use
+    # pg_upgrade/pg_dumpall, or reset a disposable dev volume once with
+    #   docker compose down -v && docker compose up -d
     image: pgvector/pgvector:pg16
     container_name: xianxiaobao_db
     restart: unless-stopped
@@ -24,6 +31,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      # First initdb on a slow host can take a while; failures during this
+      # window do not count against `retries`.
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
@@ -96,6 +106,12 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # The image's HEALTHCHECK curls the API on :8000; this container runs the
+    # task worker instead, so the inherited probe would always fail and the
+    # container would be reported unhealthy.  A crash is already covered by
+    # `restart: unless-stopped`.
+    healthcheck:
+      disable: true
     stop_grace_period: 30s
 
 volumes:

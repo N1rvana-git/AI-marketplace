@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -125,6 +126,92 @@ async def test_tool_call_deltas_are_assembled() -> None:
     assert call.id == "call_1"
     assert call.name == "search_items"
     assert call.arguments == '{"query":"相机"}'
+
+
+@pytest.mark.asyncio
+async def test_dsml_tool_call_markup_is_parsed_and_never_streamed() -> None:
+    block = (
+        '<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="search_items"> '
+        '<｜｜DSML｜｜ parameter name="query" string="true">通用型键盘，办公和游戏都能用'
+        "</｜｜DSML｜｜ parameter> "
+        '<｜｜DSML｜｜ parameter name="category" string="true">键盘</｜｜DSML｜｜ parameter> '
+        "</｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>"
+    )
+    # Split the markup at arbitrary boundaries: the filter must never leak a
+    # partial marker, even when the provider chunks mid-tag.
+    lines = [
+        "data: "
+        + json.dumps(
+            {"choices": [{"delta": {"content": block[index : index + 7]}}]},
+            ensure_ascii=False,
+        )
+        for index in range(0, len(block), 7)
+    ]
+    lines.append("data: [DONE]")
+
+    gateway = LLMGateway(_settings(), FakePool(FakeClient([FakeResponse(lines=lines)])))
+    events = await _events(gateway, tools=[{"type": "function"}])
+
+    text = "".join(event.text for event in events if event.type == "text")
+    assert "DSML" not in text
+    tool_events = [event for event in events if event.type == "tool_calls"]
+    assert len(tool_events) == 1
+    call = tool_events[0].tool_calls[0]
+    assert call.name == "search_items"
+    assert json.loads(call.arguments) == {
+        "query": "通用型键盘，办公和游戏都能用",
+        "category": "键盘",
+    }
+
+
+@pytest.mark.asyncio
+async def test_dsml_marker_surrounding_text_is_preserved() -> None:
+    block = (
+        '<｜DSML｜tool_calls><｜DSML｜invoke name="search_items">'
+        '<｜DSML｜parameter name="query" string="true">键盘</｜DSML｜parameter>'
+        "</｜DSML｜invoke></｜DSML｜tool_calls>"
+    )
+    lines = [
+        "data: "
+        + json.dumps(
+            {"choices": [{"delta": {"content": "好的，" + block + "马上。"}}]},
+            ensure_ascii=False,
+        ),
+        "data: [DONE]",
+    ]
+    gateway = LLMGateway(_settings(), FakePool(FakeClient([FakeResponse(lines=lines)])))
+    events = await _events(gateway, tools=[{"type": "function"}])
+
+    assert "".join(event.text for event in events if event.type == "text") == "好的，马上。"
+    assert events[-1].type == "tool_calls"
+    assert events[-1].tool_calls[0].name == "search_items"
+
+
+@pytest.mark.asyncio
+async def test_truncated_dsml_markup_is_dropped_not_leaked() -> None:
+    lines = [
+        "data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": (
+                                '<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="search_items">'
+                            )
+                        }
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        "data: [DONE]",
+    ]
+    gateway = LLMGateway(_settings(), FakePool(FakeClient([FakeResponse(lines=lines)])))
+    events = await _events(gateway)
+
+    assert all(event.type != "text" for event in events)
+    assert all(event.type != "tool_calls" for event in events)
 
 
 @pytest.mark.asyncio

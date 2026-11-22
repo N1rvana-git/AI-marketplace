@@ -170,20 +170,43 @@ class SecurityHeadersMiddleware:
 
 
 class BodySizeLimitMiddleware:
-    """Reject oversized payloads early (also covers chunked uploads)."""
+    """Reject oversized payloads early (also covers chunked uploads).
+
+    JSON endpoints keep the small ``MAX_REQUEST_BYTES`` cap, while the multipart
+    image endpoints are allowed ``MAX_UPLOAD_BYTES`` plus multipart overhead.
+    Without that exception the 1 MiB JSON cap would reject every phone photo
+    before ``storage.save`` could apply its own 10 MiB limit (the Vue UI tells
+    users "≤ 10MB").
+
+    The overhead allowance is deliberately *tight* (256 KiB): a multipart
+    boundary plus part headers are a few hundred bytes, so anything above that is
+    already an oversized body that must be refused by the middleware instead of
+    being buffered.  ``Settings`` rejects ``MAX_UPLOAD_BYTES < MAX_REQUEST_BYTES``
+    at start-up, so the two limits can never invert silently.
+    """
+
+    _UPLOAD_SUFFIXES = ("/items/upload-image", "/items/analyze-upload", "/items/search-by-image")
+    #: multipart boundary + part headers are measured in hundreds of bytes; a
+    #: quarter of a MiB is a generous ceiling that still refuses a 20 MiB body.
+    MULTIPART_OVERHEAD_BYTES = 262_144
 
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self.app = app
         self.max_bytes = settings.MAX_REQUEST_BYTES
+        self.upload_max_bytes = max(
+            settings.MAX_REQUEST_BYTES,
+            settings.MAX_UPLOAD_BYTES + self.MULTIPART_OVERHEAD_BYTES,
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        limit = self._limit_for(scope)
         declared = _header(scope, b"content-length")
-        if declared and declared.isdigit() and int(declared) > self.max_bytes:
-            await self._reject(scope, receive, send)
+        if declared and declared.isdigit() and int(declared) > limit:
+            await self._reject(scope, receive, send, limit)
             return
 
         received = 0
@@ -193,26 +216,32 @@ class BodySizeLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b"") or b"")
-                if received > self.max_bytes:
+                if received > limit:
                     raise _BodyTooLarge
             return message
 
         try:
             await self.app(scope, limited_receive, send)
         except _BodyTooLarge:
-            await self._reject(scope, receive, send)
+            await self._reject(scope, receive, send, limit)
 
-    async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+    def _limit_for(self, scope: Scope) -> int:
+        path = _path(scope).rstrip("/")
+        if any(path.endswith(suffix) for suffix in self._UPLOAD_SUFFIXES):
+            return self.upload_max_bytes
+        return self.max_bytes
+
+    async def _reject(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
         response = JSONResponse(
             status_code=413,
             content={
                 "error": {
                     "code": "PAYLOAD_TOO_LARGE",
-                    "message": f"Request body exceeds {self.max_bytes} bytes",
+                    "message": f"Request body exceeds {limit} bytes",
                     "trace_id": get_trace_id(),
-                    "details": {"max_bytes": self.max_bytes},
+                    "details": {"max_bytes": limit},
                 },
-                "detail": f"Request body exceeds {self.max_bytes} bytes",
+                "detail": f"Request body exceeds {limit} bytes",
             },
         )
         await response(scope, receive, send)

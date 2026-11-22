@@ -26,7 +26,7 @@ from typing import Any
 from sqlalchemy import delete, desc, select
 
 from src.app.core.config import Settings
-from src.app.core.context import context_snapshot, restored_context
+from src.app.core.context import context_snapshot, get_trace_id, restored_context
 from src.app.core.database import Database
 from src.app.core.exceptions import ConflictError, ValidationError
 from src.app.core.idempotency import (
@@ -149,12 +149,13 @@ class ChatService:
                 .scalars()
                 .all()
             )
-            all_pending = await approvals.list_pending(session, thread_id)
 
         latest = recent[0] if recent else None
         return {
             "thread_id": thread_id,
-            "is_interrupted": bool(all_pending),
+            # Must agree with the ``pending_approvals`` payload above (and with
+            # GET /items/ai/approvals): only this user's approvals count.
+            "is_interrupted": bool(pending),
             "pending_approvals": [approvals.serialize(item) for item in pending],
             "last_message_at": latest.created_at.isoformat()
             if latest and latest.created_at
@@ -310,6 +311,7 @@ class ChatService:
                 ctx=ctx,
                 is_disconnected=is_disconnected,
                 last_event_id=last_event_id,
+                outcome=outcome,
             ),
             headers={
                 **SSE_HEADERS,
@@ -319,6 +321,10 @@ class ChatService:
         )
 
     async def _start_run(self, ctx: ChatRequestContext, run_key: str) -> None:
+        # The buffer is run-scoped: clear any leftover stream for this exact
+        # idempotency key before publishing, so an expired-then-reused key can
+        # never replay a previous attempt.
+        await self.deps.buffer.clear(run_key)
         # Persist the user message *before* starting the worker so history is
         # complete even if the worker crashes immediately.
         async with self.deps.database.session() as session:
@@ -383,14 +389,18 @@ class ChatService:
                 async with self.deps.locks.hold(ctx.thread_id, run_key) as acquired:
                     if not acquired:
                         await self.deps.buffer.append(
-                            ctx.thread_id,
+                            run_key,
                             "error",
                             {
                                 "message": "该会话正在处理上一条消息，请稍后再试",
                                 "code": "THREAD_BUSY",
+                                # Mid-stream failures never pass through the HTTP
+                                # exception handler, so the frame must carry the
+                                # trace id itself or support has nothing to grep.
+                                "trace_id": get_trace_id(),
                             },
                         )
-                        failed = True
+                        await self.deps.idempotency.release(run_key)
                         return
 
                     messages = await self._build_messages(ctx)
@@ -411,20 +421,25 @@ class ChatService:
                         elif event.type == "interrupt_required":
                             interrupted = True
                             reply_parts.append(str(payload.get("message", "")))
-                        await self.deps.buffer.append(ctx.thread_id, event.type, payload)
+                        if event.type == "error":
+                            payload.setdefault("trace_id", get_trace_id())
+                        await self.deps.buffer.append(run_key, event.type, payload)
             except asyncio.CancelledError:
-                await self._safe_append(ctx.thread_id, "aborted", {"reason": "server_shutdown"})
+                await self._safe_append(run_key, "aborted", {"reason": "server_shutdown"})
+                with suppress(Exception):
+                    await self.deps.idempotency.release(run_key)
                 raise
             except Exception as exc:
                 logger.exception("chat run crashed", extra=log_extra(thread_id=ctx.thread_id))
                 failed = True
                 await self._safe_append(
-                    ctx.thread_id,
+                    run_key,
                     "error",
                     {
                         "message": "AI 服务异常，请稍后重试。",
                         "code": "AGENT_FAILED",
                         "reason": type(exc).__name__,
+                        "trace_id": get_trace_id(),
                     },
                 )
             finally:
@@ -499,12 +514,23 @@ class ChatService:
         ctx: ChatRequestContext,
         is_disconnected: DisconnectCheck | None,
         last_event_id: str | None,
+        outcome: IdempotencyOutcome,
     ) -> AsyncIterator[str]:
         settings = self.deps.settings
         cursor = last_event_id if last_event_id and last_event_id not in {"0", ""} else None
         deadline = time.monotonic() + settings.AGENT_STREAM_TTL_SECONDS
         heartbeat_after = settings.AGENT_STREAM_HEARTBEAT_SECONDS
         last_activity = time.monotonic()
+
+        # A retry that hits the completed idempotency cache (no Last-Event-ID)
+        # must not replay tokens into a bubble that may already contain text.
+        # The client only fills an empty bubble from this terminal frame.
+        if outcome is IdempotencyOutcome.REPLAY and cursor is None:
+            record = await self.deps.idempotency.get(run_key)
+            if record is not None and record.state == "completed":
+                body = record.body if isinstance(record.body, dict) else {}
+                yield sse_frame("done", {"replayed": True, **body})
+                return
 
         while time.monotonic() < deadline:
             if await _client_gone(is_disconnected):
@@ -520,7 +546,7 @@ class ChatService:
                         cancel_event.set()
                 return
 
-            entries = await self.deps.buffer.read(ctx.thread_id, cursor, block_ms=1000, count=50)
+            entries = await self.deps.buffer.read(run_key, cursor, block_ms=1000, count=50)
             if entries:
                 for entry in entries:
                     cursor = entry.id
@@ -532,15 +558,21 @@ class ChatService:
 
             record = await self.deps.idempotency.get(run_key)
             if record is not None and record.state == "completed":
-                if cursor is None:
-                    body = record.body if isinstance(record.body, dict) else {}
-                    yield sse_frame("done", {"replayed": True, **body})
+                body = record.body if isinstance(record.body, dict) else {}
+                # Reconnect after Last-Event-ID: the buffered tail was either
+                # already consumed or evicted. Close the stream with the cached
+                # reply instead of silently dropping the connection.
+                yield sse_frame("done", {"replayed": True, **body})
                 return
             if record is None:
                 # The run was released (failure) or expired: do not hang forever.
                 yield sse_frame(
                     "error",
-                    {"message": "本次回答已结束或已过期，请重新发送", "code": "RUN_GONE"},
+                    {
+                        "message": "本次回答已结束或已过期，请重新发送",
+                        "code": "RUN_GONE",
+                        "trace_id": get_trace_id(),
+                    },
                 )
                 return
 
@@ -549,7 +581,14 @@ class ChatService:
                 yield ": ping\n\n"
                 last_activity = time.monotonic()
 
-        yield sse_frame("error", {"message": "生成超时，请重试", "code": "STREAM_TIMEOUT"})
+        yield sse_frame(
+            "error",
+            {
+                "message": "生成超时，请重试",
+                "code": "STREAM_TIMEOUT",
+                "trace_id": get_trace_id(),
+            },
+        )
 
     # ----------------------------------------------------------------- helpers
     async def _append_message(
@@ -569,11 +608,13 @@ class ChatService:
         # flaky "Could not refresh instance" in the Feishu webhook tests).
         return record
 
-    async def _safe_append(self, thread_id: str, event: str, data: dict[str, Any]) -> None:
+    async def _safe_append(self, stream_key: str, event: str, data: dict[str, Any]) -> None:
         try:
-            await self.deps.buffer.append(thread_id, event, data)
+            await self.deps.buffer.append(stream_key, event, data)
         except Exception:
-            logger.exception("failed to append stream event", extra=log_extra(thread_id=thread_id))
+            logger.exception(
+                "failed to append stream event", extra=log_extra(stream_key=stream_key)
+            )
 
     async def shutdown(self, *, grace_seconds: float = 10.0) -> None:
         """Drain in-flight runs (graceful shutdown)."""

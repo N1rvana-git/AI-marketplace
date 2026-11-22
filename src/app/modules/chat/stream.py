@@ -39,13 +39,21 @@ class StreamEntry:
 
 
 class StreamBuffer(Protocol):
-    async def append(self, thread_id: str, event: str, data: dict[str, Any]) -> str: ...
+    """Ordered event log keyed by **run** (not thread).
+
+    A thread can carry many runs over its lifetime; keying the buffer by run id
+    prevents a new turn from replaying the previous turn's tokens and terminal
+    event.  ``Last-Event-ID`` remains valid because reconnects repeat the same
+    idempotency key, which derives the same stream key.
+    """
+
+    async def append(self, stream_key: str, event: str, data: dict[str, Any]) -> str: ...
 
     async def read(
-        self, thread_id: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
+        self, stream_key: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
     ) -> list[StreamEntry]: ...
 
-    async def clear(self, thread_id: str) -> None: ...
+    async def clear(self, stream_key: str) -> None: ...
 
 
 def _decode(fields: dict[Any, Any]) -> tuple[str, dict[str, Any]]:
@@ -71,11 +79,11 @@ class RedisStreamBuffer:
         self.maxlen = maxlen
         self.namespace = namespace
 
-    def _key(self, thread_id: str) -> str:
-        return f"{self.namespace}:{thread_id}"
+    def _key(self, stream_key: str) -> str:
+        return f"{self.namespace}:{stream_key}"
 
-    async def append(self, thread_id: str, event: str, data: dict[str, Any]) -> str:
-        key = self._key(thread_id)
+    async def append(self, stream_key: str, event: str, data: dict[str, Any]) -> str:
+        key = self._key(stream_key)
         message_id = await self.client.xadd(
             key,
             {"event": event, "data": json.dumps(data, ensure_ascii=False, default=str)},
@@ -86,9 +94,9 @@ class RedisStreamBuffer:
         return message_id.decode() if isinstance(message_id, bytes) else str(message_id)
 
     async def read(
-        self, thread_id: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
+        self, stream_key: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
     ) -> list[StreamEntry]:
-        key = self._key(thread_id)
+        key = self._key(stream_key)
         cursor = after_id or "0-0"
         batches = await self.client.xread({key: cursor}, count=count, block=block_ms)
         entries: list[StreamEntry] = []
@@ -108,8 +116,8 @@ class RedisStreamBuffer:
                 )
         return entries
 
-    async def clear(self, thread_id: str) -> None:
-        await self.client.delete(self._key(thread_id))
+    async def clear(self, stream_key: str) -> None:
+        await self.client.delete(self._key(stream_key))
 
 
 class InMemoryStreamBuffer:
@@ -123,25 +131,25 @@ class InMemoryStreamBuffer:
         self._touched: dict[str, float] = {}
         self._condition = asyncio.Condition()
 
-    async def append(self, thread_id: str, event: str, data: dict[str, Any]) -> str:
+    async def append(self, stream_key: str, event: str, data: dict[str, Any]) -> str:
         async with self._condition:
             self._counter += 1
             entry_id = f"{self._counter}-0"
-            bucket = self._entries.setdefault(thread_id, [])
+            bucket = self._entries.setdefault(stream_key, [])
             bucket.append(StreamEntry(id=entry_id, event=event, data=data))
             if len(bucket) > self.maxlen:
                 del bucket[: len(bucket) - self.maxlen]
-            self._touched[thread_id] = time.monotonic()
+            self._touched[stream_key] = time.monotonic()
             self._condition.notify_all()
             return entry_id
 
     async def read(
-        self, thread_id: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
+        self, stream_key: str, after_id: str | None, *, block_ms: int = 1000, count: int = 50
     ) -> list[StreamEntry]:
         deadline = time.monotonic() + max(block_ms, 1) / 1000
         async with self._condition:
             while True:
-                bucket = self._entries.get(thread_id, [])
+                bucket = self._entries.get(stream_key, [])
                 pending = _after(bucket, after_id)
                 if pending:
                     return pending[:count]
@@ -153,18 +161,18 @@ class InMemoryStreamBuffer:
                 except TimeoutError:
                     return []
 
-    async def clear(self, thread_id: str) -> None:
+    async def clear(self, stream_key: str) -> None:
         async with self._condition:
-            self._entries.pop(thread_id, None)
-            self._touched.pop(thread_id, None)
+            self._entries.pop(stream_key, None)
+            self._touched.pop(stream_key, None)
             self._condition.notify_all()
 
     def purge_expired(self) -> None:
         now = time.monotonic()
-        for thread_id, touched in list(self._touched.items()):
+        for stream_key, touched in list(self._touched.items()):
             if now - touched > self.ttl:
-                self._entries.pop(thread_id, None)
-                self._touched.pop(thread_id, None)
+                self._entries.pop(stream_key, None)
+                self._touched.pop(stream_key, None)
 
 
 def _after(entries: list[StreamEntry], after_id: str | None) -> list[StreamEntry]:

@@ -89,8 +89,23 @@ class TokenService:
         role: str = "user",
         expires_delta: timedelta | None = None,
         extra_claims: dict[str, Any] | None = None,
+        token_version: int = 1,
+        orig_iat: int | None = None,
     ) -> str:
+        """Mint an access token.
+
+        Two claims bound the session:
+
+        * ``tv`` - the account's ``token_version`` at issue time.  The auth
+          dependency compares it with the database, so bumping the column
+          revokes every outstanding token (logout).
+        * ``orig_iat`` - the timestamp of the *first* login of this session
+          chain.  ``/auth/refresh`` propagates it unchanged, which makes the
+          absolute session lifetime impossible to extend by refreshing forever.
+        """
+
         now = datetime.now(UTC)
+        issued_at = int(now.timestamp())
         expire = now + (
             expires_delta
             if expires_delta is not None
@@ -99,12 +114,14 @@ class TokenService:
         payload: dict[str, Any] = {
             "sub": str(subject),
             "role": role,
-            "iat": int(now.timestamp()),
-            "nbf": int(now.timestamp()),
+            "iat": issued_at,
+            "nbf": issued_at,
             "exp": int(expire.timestamp()),
             "iss": self.settings.JWT_ISSUER,
             "aud": self.settings.JWT_AUDIENCE,
             "jti": secrets.token_hex(8),
+            "tv": int(token_version),
+            "orig_iat": issued_at if orig_iat is None else int(orig_iat),
         }
         if extra_claims:
             payload.update(extra_claims)

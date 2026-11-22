@@ -25,6 +25,9 @@ def _settings(tmp_path: Path, **overrides: Any) -> Settings:
         "SECRET_KEY": "x" * 48,
         "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
         "UPLOAD_DIR": str(tmp_path),
+        # Must stay <= MAX_UPLOAD_BYTES: Settings fails fast on an inverted pair,
+        # because an upload cap tighter than the JSON cap 413s every photo.
+        "MAX_REQUEST_BYTES": 1024,
     }
     base.update(overrides)
     return Settings(_env_file=None, **base)

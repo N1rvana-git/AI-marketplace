@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -63,6 +64,79 @@ class ToolSpec:
 
 
 # --------------------------------------------------------------------------- #
+# Untrusted text
+# --------------------------------------------------------------------------- #
+#: Marker syntax used by chat templates to fake a role/control boundary
+#: (``<|im_start|>``, the full-width ``<｜DSML｜ ...>`` variant of some
+#: providers, ...).  A marketplace title has no legitimate reason to contain it.
+_FAKE_CONTROL_MARKER = re.compile(r"<[^<>]*(?:[|｜]|DSML)[^<>]*>", re.IGNORECASE | re.DOTALL)
+#: Any other angle-bracket "tag" from an untrusted field.  A product title has no
+#: legitimate reason to contain markup, and leaving ``<script>``/``<system>`` in
+#: place gives the model a forged structure to imitate, so all tags are dropped
+#: (after the control markers above, which also cover multi-line payloads).
+_ANGLE_TAG = re.compile(r"<[^<>]*>", re.DOTALL)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _sanitize_untrusted(text: str, max_len: int = 120) -> str:
+    """Neutralise untrusted text before it reaches the model.
+
+    Product names, tags and scraped titles are attacker-controlled.  We drop
+    control characters, fold newlines/tabs into spaces and strip forged control
+    markers so a listing can never smuggle role boundaries or multi-line
+    "instructions" into the conversation.  The output is length-bounded too.
+    """
+
+    if not text:
+        return ""
+    # Newlines/tabs become spaces *before* the control-character sweep: deleting
+    # them outright would glue neighbouring words together.
+    cleaned = re.sub(r"[\r\n\t\f\v]+", " ", str(text))
+    cleaned = _CONTROL_CHARS.sub("", cleaned)
+    cleaned = _FAKE_CONTROL_MARKER.sub("", cleaned)
+    cleaned = _ANGLE_TAG.sub("", cleaned)
+    cleaned = _WHITESPACE.sub(" ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def plan_relaxed_search(
+    *, query: str, keyword: str | None, category: str | None
+) -> tuple[str, str | None] | None:
+    """Plan the deterministic Stage-2 relaxed search.
+
+    Returns ``(relaxed_query, relaxed_keyword)`` when a category filter can be
+    relaxed, or ``None`` when there is no category to drop.  Price bounds are
+    deliberately absent: the caller re-uses the original budget unchanged.
+    """
+
+    category_text = (category or "").strip()
+    if not category_text:
+        return None
+    relaxed_query = _merge_query_terms(query, category_text)
+    keyword_text = (keyword or "").strip()
+    if keyword_text and keyword_text.casefold() == category_text.casefold():
+        # A hard keyword that merely repeats the category would re-impose the
+        # same over-restrictive filter the relaxation is trying to remove.
+        return relaxed_query, None
+    return relaxed_query, keyword
+
+
+def _merge_query_terms(*parts: str | None) -> str:
+    """Join distinct terms in order, skipping ones already covered by a peer."""
+
+    merged: list[str] = []
+    for raw in parts:
+        term = (raw or "").strip()
+        if not term:
+            continue
+        if any(term in existing or existing in term for existing in merged):
+            continue
+        merged.append(term)
+    return " ".join(merged)
+
+
+# --------------------------------------------------------------------------- #
 # Handlers
 # --------------------------------------------------------------------------- #
 async def _search_platform_products(
@@ -75,61 +149,141 @@ async def _search_platform_products(
     max_price: float | None = None,
     sort_by: str = "relevance",
 ) -> str:
+    filters = {
+        "keyword": keyword,
+        "category": category,
+        "min_price": min_price,
+        "max_price": max_price,
+        "sort_by": sort_by,
+    }
+    # Stage 1: exactly what the model asked for.
+    hits, mode = await _platform_search_once(
+        ctx,
+        query=query,
+        keyword=keyword,
+        category=category,
+        min_price=min_price,
+        max_price=max_price,
+        sort_by=sort_by,
+    )
+    relaxed = False
+    note: str | None = None
+    # Stage 2: a category is a *hint*, not a hard taxonomy.  Untagged listings
+    # whose title matches are invisible under a tag-only filter, so on an empty
+    # result we retry once without it - never widening the explicit budget red
+    # line.  The vector is recomputed *outside* any DB session again.
+    if not hits:
+        plan = plan_relaxed_search(query=query, keyword=keyword, category=category)
+        if plan is not None:
+            relaxed = True
+            relaxed_query, relaxed_keyword = plan
+            hits, mode = await _platform_search_once(
+                ctx,
+                query=relaxed_query,
+                keyword=relaxed_keyword,
+                category=None,
+                min_price=min_price,
+                max_price=max_price,
+                sort_by=sort_by,
+            )
+            if hits:
+                note = "未找到精确类目标签，已放宽类目限制按语义与标题召回"
+    if not hits:
+        return json.dumps(
+            {
+                "status": "empty",
+                "mode": mode,
+                "query": query,
+                "filters": filters,
+                "relaxed": relaxed,
+                "results": [],
+            },
+            ensure_ascii=False,
+        )
+    results = [
+        {
+            "id": hit.item.id,
+            # Untrusted fields: strip control markers/newlines before the
+            # model sees them (indirect prompt-injection defence).
+            "name": _sanitize_untrusted(hit.item.name),
+            "price": hit.item.price,
+            "inventory": hit.item.inventory,
+            "tags": [_sanitize_untrusted(tag.name) for tag in hit.item.tags],
+            "match_reason": hit.match_reason,
+            "score": round(hit.score, 6),
+        }
+        for hit in hits
+    ]
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "mode": mode,
+        "filters": filters,
+        "relaxed": relaxed,
+        "results": results,
+    }
+    if note is not None:
+        payload["note"] = note
+    return _truncate(json.dumps(payload, ensure_ascii=False))
+
+
+async def _platform_search_once(
+    ctx: ToolContext,
+    *,
+    query: str,
+    keyword: str | None,
+    category: str | None,
+    min_price: float | None,
+    max_price: float | None,
+    sort_by: str,
+) -> tuple[list[Any], str]:
+    """One retrieval attempt: embed *then* open a short DB session.
+
+    The embedding call is deliberately outside ``database.session()``: holding a
+    pooled connection during a 5 s upstream timeout is what let 50 streams
+    exhaust the pool.
+    """
+
+    query_vector = await items_service.embed_query(ctx.deps.embeddings, query)
     async with ctx.deps.database.session() as session:
         hits, mode = await items_service.search_by_text_hybrid(
             session,
             query,
-            embeddings=ctx.deps.embeddings,
-            vision=ctx.deps.vision,
+            embeddings=None,
+            vision=None,
             limit=5,
             keyword=keyword,
             category=category,
             min_price=min_price,
             max_price=max_price,
             sort_by=sort_by,
+            query_vector=query_vector,
+            min_similarity=ctx.deps.settings.EMBEDDING_MIN_SIMILARITY,
         )
-        filters = {
-            "keyword": keyword,
-            "category": category,
-            "min_price": min_price,
-            "max_price": max_price,
-            "sort_by": sort_by,
-        }
-        if not hits:
-            return json.dumps(
-                {
-                    "status": "empty",
-                    "mode": mode,
-                    "query": query,
-                    "filters": filters,
-                    "results": [],
-                },
-                ensure_ascii=False,
-            )
-        results = [
-            {
-                "id": hit.item.id,
-                "name": hit.item.name,
-                "price": hit.item.price,
-                "inventory": hit.item.inventory,
-                "tags": [tag.name for tag in hit.item.tags],
-                "match_reason": hit.match_reason,
-                "score": round(hit.score, 6),
-            }
-            for hit in hits
-        ]
-        return _truncate(
-            json.dumps(
-                {"status": "ok", "mode": mode, "filters": filters, "results": results},
-                ensure_ascii=False,
-            )
-        )
+    # CLIP cross-modal fallback when text retrieval found nothing: inference
+    # happens between two short DB sessions, never inside one.
+    if not hits and ctx.deps.vision is not None and getattr(ctx.deps.vision, "available", False):
+        try:
+            image_vector = await ctx.deps.vision.text_embedding(query)
+        except FeatureUnavailableError:
+            return hits, mode
+        async with ctx.deps.database.session() as session:
+            hits = await items_service.search_by_image_vector_hits(session, image_vector, limit=5)
+        if hits:
+            mode = "python"
+    return hits, mode
 
 
 async def _search_platform_policy(ctx: ToolContext, query: str) -> str:
+    # Embed before checking out a connection; the session only runs SQL.
+    query_vector = await knowledge_service.embed_query(ctx.deps.embeddings, query)
     async with ctx.deps.database.session() as session:
         hits, mode = await knowledge_service.search_policy_hybrid(
-            session, query, embeddings=ctx.deps.embeddings, limit=3
+            session,
+            query,
+            embeddings=None,
+            limit=3,
+            query_vector=query_vector,
+            min_similarity=ctx.deps.settings.POLICY_MIN_SIMILARITY,
         )
         if not hits:
             return json.dumps(
@@ -138,7 +292,7 @@ async def _search_platform_policy(ctx: ToolContext, query: str) -> str:
             )
         results = [
             {
-                "title": hit.item.title,
+                "title": _sanitize_untrusted(hit.item.title),
                 "content": (hit.item.content or "")[:260],
                 "match_reason": hit.match_reason,
                 "score": round(hit.score, 6),

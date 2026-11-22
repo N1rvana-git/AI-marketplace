@@ -19,6 +19,14 @@ from src.app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
+_COMMIT_SHA_HEX = frozenset("0123456789abcdef")
+
+
+def _is_commit_sha(value: str) -> bool:
+    """True for a full 40-char git commit SHA (the only immutable HF revision)."""
+
+    return len(value) == 40 and set(value.lower()) <= _COMMIT_SHA_HEX
+
 
 class VisionService:
     def __init__(self, settings: Settings) -> None:
@@ -44,8 +52,22 @@ class VisionService:
                 import torch
                 from transformers import ChineseCLIPModel, ChineseCLIPProcessor
 
-                processor = ChineseCLIPProcessor.from_pretrained(self.settings.VISION_MODEL)
-                model: Any = ChineseCLIPModel.from_pretrained(self.settings.VISION_MODEL)
+                revision = self.settings.VISION_MODEL_REVISION
+                if not _is_commit_sha(revision):
+                    # Supply-chain hardening: a branch/tag can be moved upstream,
+                    # a commit SHA cannot.  Warn loudly instead of failing, so a
+                    # local/dev setup still works while production gets nudged.
+                    logger.warning(
+                        "VISION_MODEL_REVISION is not a commit SHA; "
+                        "pin it in production to make model downloads immutable",
+                        extra={"ctx_model": self.settings.VISION_MODEL, "ctx_revision": revision},
+                    )
+                processor = ChineseCLIPProcessor.from_pretrained(
+                    self.settings.VISION_MODEL, revision=revision
+                )
+                model: Any = ChineseCLIPModel.from_pretrained(
+                    self.settings.VISION_MODEL, revision=revision
+                )
                 model.eval()
                 device = "cuda" if torch.cuda.is_available() else "cpu"
                 model.to(device)

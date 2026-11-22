@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -44,6 +45,23 @@ class UserPublic(BaseModel):
     created_at: object | None = None
 
 
+class UserPublicProfile(BaseModel):
+    """Anonymous-safe projection for ``GET /users/{user_id}``.
+
+    The endpoint is public, so it must never disclose the account e-mail
+    (enumeration -> phishing/spam), the role (which accounts are admins), the
+    phone number or the Feishu open id.  Only the identity needed to render a
+    seller card is exposed; ``response_model`` drops every other ORM attribute,
+    which is what makes the omission structural rather than accidental.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    created_at: datetime | None = None
+
+
 class UserAdminView(UserPublic):
     phone: str | None = None
     feishu_open_id: str | None = None
@@ -59,4 +77,11 @@ def ensure_valid_role(role: str) -> str:
     return role
 
 
-__all__ = ["UserAdminView", "UserPublic", "UserRegister", "UserRoleUpdate", "ensure_valid_role"]
+__all__ = [
+    "UserAdminView",
+    "UserPublic",
+    "UserPublicProfile",
+    "UserRegister",
+    "UserRoleUpdate",
+    "ensure_valid_role",
+]

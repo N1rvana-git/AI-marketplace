@@ -8,6 +8,7 @@ to the main model, reducing prompt tokens and accidental tool calls.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -73,6 +74,24 @@ _SHOPPING_WORDS = (
     "买",
 )
 
+#: Short, context-dependent turns ("通用的呢？", "还有吗") carry no product noun.
+#: They inherit the previous shopping/order intent instead of falling back to
+#: chitchat (which would expose no tools at all).
+_FOLLOW_UP_HINTS = (
+    "呢",
+    "吗",
+    "这个",
+    "那个",
+    "还有",
+    "其他",
+    "别的",
+    "通用",
+    "怎么",
+    "？",
+    "?",
+)
+_FOLLOW_UP_MAX_CHARS = 24
+
 
 @dataclass(frozen=True)
 class IntentDecision:
@@ -102,4 +121,41 @@ def classify_intent(message: str) -> IntentDecision:
     return IntentDecision("chitchat", 0.5, INTENT_TOOLS["chitchat"], "default")
 
 
-__all__ = ["INTENT_TOOLS", "Intent", "IntentDecision", "classify_intent"]
+def classify_intent_with_history(message: str, history: Sequence[str]) -> IntentDecision:
+    """Classify a turn, letting short follow-ups inherit the prior intent.
+
+    ``classify_intent`` is intentionally message-local.  That breaks follow-ups
+    like "通用的呢？" which contain no domain noun, so the model would receive no
+    tools at all.  Only short anaphoric turns inherit; ordinary chitchat
+    ("谢谢") still stays tool-free.
+    """
+
+    decision = classify_intent(message)
+    if decision.intent != "chitchat":
+        return decision
+
+    text = (message or "").strip()
+    if len(text) > _FOLLOW_UP_MAX_CHARS:
+        return decision
+    if not any(hint in text for hint in _FOLLOW_UP_HINTS):
+        return decision
+
+    for previous in reversed(list(history)):
+        prior = classify_intent(previous)
+        if prior.intent != "chitchat":
+            return IntentDecision(
+                prior.intent,
+                0.6,
+                prior.tools,
+                f"context:{prior.matched}",
+            )
+    return decision
+
+
+__all__ = [
+    "INTENT_TOOLS",
+    "Intent",
+    "IntentDecision",
+    "classify_intent",
+    "classify_intent_with_history",
+]

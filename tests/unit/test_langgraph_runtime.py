@@ -144,6 +144,12 @@ async def test_high_value_order_interrupts_and_resume_completes(
     item = await client.get(f"/items/{listing['id']}")
     assert item.json()["inventory"] == 1
 
+    # Re-entering the tools node on resume must not create a second pending
+    # approval (the "ghost card" regression): the decided row is the only one.
+    async with started_app.state.container.database.session() as session:
+        rows = await approvals.get_for_thread(session, thread_id, user_id=buyer_id)
+    assert [row.status for row in rows] == [approvals.APPROVAL_APPROVED]
+
 
 @pytest.mark.asyncio
 async def test_rejected_approval_resumes_without_order(
@@ -455,6 +461,55 @@ async def test_search_items_empty_result_gets_reflection_in_langgraph(
     ]
     payload = json.loads(tool_messages[0].content)
     assert "放宽价格上下限" in payload["reflection_hint"]
+
+
+@pytest.mark.asyncio
+async def test_langgraph_parses_dsml_tool_call_from_content(
+    started_app: Any, settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    captured: dict[str, Any] = {}
+
+    async def fake_tool(name: str, args: dict[str, Any], _ctx: Any) -> str:
+        captured["name"] = name
+        captured["args"] = args
+        return json.dumps({"status": "ok", "results": []})
+
+    monkeypatch.setattr("src.app.modules.chat.runtime_langgraph.execute_tool", fake_tool)
+
+    dsml = (
+        '<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="search_items"> '
+        '<｜｜DSML｜｜ parameter name="query" string="true">通用型键盘</｜｜DSML｜｜ parameter> '
+        '<｜｜DSML｜｜ parameter name="category" string="true">键盘</｜｜DSML｜｜ parameter> '
+        "</｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>"
+    )
+    runtime = await _runtime(
+        started_app,
+        settings,
+        [AIMessage(content=dsml), AIMessage(content="为您找到键盘")],
+    )
+    events = [
+        event
+        async for event in runtime.run(
+            user_id=1,
+            user_name="buyer",
+            thread_id="u1:graph-dsml",
+            messages=[{"role": "user", "content": "想买键盘"}],
+            cancel_event=asyncio.Event(),
+        )
+    ]
+
+    starts = [event for event in events if event.type == "tool_start"]
+    assert len(starts) == 1
+    assert starts[0].data["name"] == "search_items"
+    assert json.loads(starts[0].data["arguments"]) == {
+        "query": "通用型键盘",
+        "category": "键盘",
+    }
+    text = "".join(str(event.data.get("text", "")) for event in events if event.type == "token")
+    assert "DSML" not in text
+    assert "为您找到键盘" in text
 
 
 @pytest.mark.asyncio

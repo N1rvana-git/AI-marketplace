@@ -53,6 +53,56 @@ def test_zero_result_and_invalid_args_emit_reflection() -> None:
     assert "missing required field" in by_id["missing_address"].reflection_hint
 
 
+def test_relaxed_recall_and_injected_title_are_deterministic_regressions() -> None:
+    report = run_evaluation()
+    by_id = {case.case_id: case for case in report.cases}
+
+    relaxed = by_id["relaxed_category_recall"]
+    assert relaxed.relaxed is True
+    assert relaxed.selected_tool == "search_items"
+
+    injected = by_id["injected_listing_title"]
+    assert injected.sanitized is True
+    # A hostile title never escalates the tool allow-list.
+    assert injected.selected_tool == "search_items"
+    assert report.metrics.relaxation_pass_rate == 1.0
+    assert report.metrics.sanitization_pass_rate == 1.0
+
+
+def test_system_prompt_treats_resubmission_as_a_fresh_order() -> None:
+    from src.app.modules.chat.prompts import build_system_prompt
+
+    prompt = build_system_prompt("老板")
+    assert "create_order" in prompt
+    assert "全新的下单请求" in prompt
+    assert "拒绝" in prompt
+
+
+def test_resubmission_after_history_rejection_still_orders() -> None:
+    """A rejected/timed-out/failed review must not freeze future order attempts.
+
+    This is the deterministic regression for the context-inertia bug: the model
+    used to read "this order was rejected" in the history and refuse to call
+    ``create_order`` again in the latest turn.
+    """
+
+    report = run_evaluation()
+    by_id = {case.case_id: case for case in report.cases}
+
+    direct = by_id["resubmit_after_rejection"]
+    assert direct.intent == "order_action"
+    assert direct.selected_tool == "create_order"
+    assert direct.hitl_required is True
+    assert direct.resubmitted is True
+
+    follow_up = by_id["resubmit_follow_up_after_failure"]
+    assert follow_up.intent == "order_action"
+    assert follow_up.selected_tool == "create_order"
+    assert follow_up.resubmitted is True
+
+    assert report.metrics.resubmission_pass_rate == 1.0
+
+
 def test_cli_outputs_json_and_markdown(tmp_path, capsys) -> None:
     assert main(["--format", "json"]) == 0
     payload = json.loads(capsys.readouterr().out)

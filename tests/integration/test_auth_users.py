@@ -124,9 +124,21 @@ async def test_admin_can_list_users_and_change_roles(
 @pytest.mark.asyncio
 async def test_get_public_user_profile(client: AsyncClient, auth_headers: dict[str, str]) -> None:
     me = await client.get("/auth/me", headers=auth_headers)
-    response = await client.get(f"/users/{me.json()['id']}")
+    user_id = me.json()["id"]
+    response = await client.get(f"/users/{user_id}")
     assert response.status_code == 200
-    assert response.json()["email"] == "user@example.com"
+
+    body = response.json()
+    # Anonymous endpoint: identity only.  Enumerating ids must never disclose the
+    # account e-mail (phishing/spam list) or the role (which ids are admins).
+    assert body["id"] == user_id
+    assert body["username"]
+    assert "created_at" in body
+    assert set(body) == {"id", "username", "created_at"}
+    assert "email" not in body
+    assert "role" not in body
+    assert "phone" not in body
+    assert "feishu_open_id" not in body
 
     missing = await client.get("/users/99999")
     assert missing.status_code == 404

@@ -108,6 +108,14 @@ async def set_role(session: AsyncSession, user: UserModel, role: str) -> UserMod
     return user
 
 
+async def revoke_sessions(session: AsyncSession, user: UserModel) -> int:
+    """Invalidate every access token this account ever received."""
+
+    version = await repository.bump_token_version(session, user.id)
+    logger.info("user sessions revoked", extra={"ctx_user_id": user.id, "ctx_version": version})
+    return version
+
+
 __all__ = [
     "authenticate",
     "bind_feishu_account",
@@ -115,5 +123,6 @@ __all__ = [
     "get_user_or_404",
     "list_users",
     "register_user",
+    "revoke_sessions",
     "set_role",
 ]

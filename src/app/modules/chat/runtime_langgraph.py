@@ -34,6 +34,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langgraph.config import get_config, get_stream_writer
+from langgraph.constants import CONFIG_KEY_RESUMING
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import Command, interrupt
@@ -42,7 +43,9 @@ from src.app.core.config import Settings
 from src.app.core.exceptions import ApprovalRequiredError, ConflictError
 from src.app.core.logging import get_logger
 from src.app.modules.chat import approvals
-from src.app.modules.chat.intent import INTENT_TOOLS, classify_intent
+from src.app.modules.chat.intent import INTENT_TOOLS, classify_intent_with_history
+from src.app.modules.chat.llm_gateway import parse_dsml_tool_calls
+from src.app.modules.chat.models import APPROVAL_PENDING
 from src.app.modules.chat.reflection import inject_reflection, is_error_result
 from src.app.modules.chat.stream_runtime import AgentEvent
 from src.app.modules.chat.tools import ToolContext, ToolDeps, execute_tool, openai_tools
@@ -90,6 +93,24 @@ class LangGraphAgentRuntime:
             }
         intent = str(state.get("intent") or "shopping_search")
         response = await self._model_for(intent).ainvoke(state["messages"])
+        if not getattr(response, "tool_calls", None):
+            content = response.content if isinstance(response.content, str) else ""
+            if "DSML" in content.upper():
+                # Some providers put tool calls in ``content`` instead of the
+                # native ``tool_calls`` field.  Normalise them so the graph can
+                # route to the tools node and no markup reaches the user.
+                clean, calls = parse_dsml_tool_calls(content)
+                response = AIMessage(
+                    content=clean,
+                    tool_calls=[
+                        {
+                            "name": call.name,
+                            "args": json.loads(call.arguments or "{}"),
+                            "id": call.id,
+                        }
+                        for call in calls
+                    ],
+                )
         return {"messages": [response], "steps": steps}
 
     def _model_for(self, intent: str) -> Any:
@@ -153,39 +174,82 @@ class LangGraphAgentRuntime:
                 try:
                     content = await execute_tool(name, arguments, context)
                 except ApprovalRequiredError as exc:
-                    interrupted = True
-                    approval = await self._request_approval(
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        action=name,
-                        details=exc.details,
-                        reason=exc.message,
-                    )
-                    decision = interrupt(
-                        {
-                            "approval_id": approval.id,
-                            "thread_id": thread_id,
-                            "action": name,
-                            "reason": approval.reason,
-                            "payload": exc.details,
-                            "message": (
-                                "这笔订单金额超过了自动授权额度，已提交人工审核。"
-                                "审核通过后会立即为您下单。"
-                            ),
-                            "expires_at": approval.expires_at.isoformat()
-                            if approval.expires_at
-                            else None,
-                        }
-                    )
-                    if isinstance(decision, dict) and decision.get("approved"):
-                        order_id = decision.get("order_id")
-                        content = (
-                            f"人工审核已通过，订单 #{order_id} 已创建。"
-                            if order_id
-                            else "人工审核已通过，订单已创建。"
+                    decision: Any = None
+                    if _is_resuming():
+                        # LangGraph re-executes the node from the top when it
+                        # resumes from ``interrupt``.  The approval was already
+                        # decided (and executed) by ``/resume``, so requesting a
+                        # new one here would leave a ghost card behind.  Just
+                        # consume the resume value and continue the conversation.
+                        interrupted = True
+                        decision = interrupt(
+                            {
+                                "thread_id": thread_id,
+                                "action": name,
+                                "reason": exc.message,
+                                "payload": exc.details,
+                                "message": (
+                                    "这笔订单金额超过了自动授权额度，已提交人工审核。"
+                                    "审核通过后会立即为您下单。"
+                                ),
+                            }
                         )
                     else:
-                        content = "人工审核未通过，本次下单已取消。"
+                        approval = await self._request_approval(
+                            thread_id=thread_id,
+                            user_id=user_id,
+                            action=name,
+                            details=exc.details,
+                            reason=exc.message,
+                        )
+                        if approval.status != APPROVAL_PENDING:
+                            # Second guard: only a pending row may produce an
+                            # ``interrupt_required`` event (no ghost cards).
+                            logger.error(
+                                "approval is not pending; refusing to interrupt",
+                                extra={
+                                    "ctx_approval_id": approval.id,
+                                    "ctx_status": approval.status,
+                                    "ctx_thread_id": thread_id,
+                                },
+                            )
+                            ok = False
+                            content = json.dumps(
+                                {
+                                    "status": "error",
+                                    "code": "APPROVAL_STATE_INVALID",
+                                    "message": "审批状态异常，请稍后重试",
+                                    "approval_id": approval.id,
+                                    "approval_status": approval.status,
+                                },
+                                ensure_ascii=False,
+                            )
+                        else:
+                            interrupted = True
+                            decision = interrupt(
+                                {
+                                    "approval_id": approval.id,
+                                    "thread_id": thread_id,
+                                    "action": name,
+                                    "reason": approval.reason,
+                                    "payload": exc.details,
+                                    "message": (
+                                        "这笔订单金额超过了自动授权额度，已提交人工审核。"
+                                        "审核通过后会立即为您下单。"
+                                    ),
+                                    "expires_at": approvals.isoformat_utc(approval.expires_at),
+                                }
+                            )
+                    if interrupted:
+                        if isinstance(decision, dict) and decision.get("approved"):
+                            order_id = decision.get("order_id")
+                            content = (
+                                f"人工审核已通过，订单 #{order_id} 已创建。"
+                                if order_id
+                                else "人工审核已通过，订单已创建。"
+                            )
+                        else:
+                            content = "人工审核未通过，本次下单已取消。"
                 except Exception as exc:
                     logger.exception("langgraph tool execution crashed", extra={"ctx_tool": name})
                     ok = False
@@ -228,15 +292,13 @@ class LangGraphAgentRuntime:
             )
 
         has_history = bool(snapshot.values.get("messages"))
-        last_user = next(
-            (
-                str(item.get("content") or "")
-                for item in reversed(messages)
-                if item.get("role") == "user"
-            ),
-            "",
+        user_texts = [
+            str(item.get("content") or "") for item in messages if item.get("role") == "user"
+        ]
+        decision = classify_intent_with_history(
+            user_texts[-1] if user_texts else "",
+            user_texts[:-1],
         )
-        decision = classify_intent(last_user)
         yield AgentEvent("intent", {"intent": decision.intent, "tools": list(decision.tools)})
         payload: dict[str, Any] = (
             {
@@ -448,6 +510,21 @@ def _pending_interrupts(snapshot: Any) -> list[dict[str, Any]]:
                 }
             )
     return pending
+
+
+def _is_resuming() -> bool:
+    """True while a node is re-executed by ``Command(resume=...)``.
+
+    ``CONFIG_KEY_RESUMING`` is set by Pregel for the whole resumed run, which is
+    exactly what we need to tell a replay of an already-decided interrupt apart
+    from a brand-new user action.
+    """
+
+    try:
+        configurable = get_config().get("configurable", {})
+    except Exception:  # pragma: no cover - called outside a graph run
+        return False
+    return bool(configurable.get(CONFIG_KEY_RESUMING))
 
 
 def _emit(payload: dict[str, Any]) -> None:

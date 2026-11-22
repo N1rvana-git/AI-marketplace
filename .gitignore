@@ -78,3 +78,8 @@ _pdf_extract.txt
 
 # Load-test artifacts (see docs/LOAD-TEST-REPORT.md)
 .perf/
+
+# Documentation stays local-only: architecture notes, runbooks and the sprint
+# reports (H1/H3/H4/H5, interview prep, frontend integration) are working
+# documents, not part of the published repository.
+docs/

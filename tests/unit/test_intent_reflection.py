@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from src.app.modules.chat.intent import INTENT_TOOLS, classify_intent
+from src.app.modules.chat.intent import (
+    INTENT_TOOLS,
+    classify_intent,
+    classify_intent_with_history,
+)
 from src.app.modules.chat.reflection import inject_reflection, is_error_result
 
 
@@ -54,6 +58,28 @@ def test_empty_search_gets_reflection_hint_once() -> None:
     )
     assert attempt2 == 2
     assert "已经自动重试过一次" in json.loads(exhausted)["reflection_hint"]
+
+
+def test_elided_follow_up_inherits_shopping_context() -> None:
+    decision = classify_intent_with_history("通用的呢？", ["有什么键盘推荐"])
+    assert decision.intent == "shopping_search"
+    assert decision.tools == INTENT_TOOLS["shopping_search"]
+    assert decision.matched.startswith("context:")
+
+
+def test_question_follow_up_inherits_order_context() -> None:
+    decision = classify_intent_with_history("？你在说什么", ["帮我下单这台键盘"])
+    assert decision.intent == "order_action"
+    assert decision.tools == INTENT_TOOLS["order_action"]
+
+
+def test_plain_chitchat_does_not_inherit_tools() -> None:
+    decision = classify_intent_with_history("谢谢", ["有什么键盘推荐"])
+    assert decision.intent == "chitchat"
+    assert decision.tools == ()
+
+    farewell = classify_intent_with_history("再见", ["有什么键盘推荐"])
+    assert farewell.intent == "chitchat"
 
 
 def test_invalid_arguments_reflection_includes_issues() -> None:
