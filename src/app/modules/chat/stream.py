@@ -24,7 +24,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from src.app.core.logging import get_logger
 
@@ -205,6 +205,18 @@ end
 """
 
 
+_LeaseMode = Literal["local", "redis"]
+
+
+@dataclass(frozen=True)
+class _ThreadLease:
+    """Mode and client captured when a lock was actually acquired."""
+
+    run_id: str
+    mode: _LeaseMode
+    client: Any | None = None
+
+
 @dataclass
 class ThreadLockManager:
     """Serialises runs of the same conversation (per-thread mutex).
@@ -212,12 +224,23 @@ class ThreadLockManager:
     A watchdog renews the TTL while the run is alive, so a long multi-step turn
     cannot lose its lock; if the process dies the TTL expires and the next
     request can proceed.  Only the owner can release (compare-and-delete).
+
+    If Redis is unavailable, acquisition degrades to a best-effort process-local
+    mutex.  It still serialises runs in this process, but other replicas use
+    their own local maps, so the degraded mode does not provide cross-process
+    mutual exclusion.  A lease's release path is chosen from the mode that
+    acquired it, not from whether Redis happens to be available later.
     """
 
     redis_manager: Any | None
     ttl: int = 30
     _local: dict[str, str] = field(default_factory=dict)
     _local_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # In-process ownership for both modes (including a Redis SET in flight), so
+    # a degraded request cannot overlap a Redis-backed request for the same
+    # thread.  `_local` itself remains the owner map for local leases only.
+    _leases: dict[str, _ThreadLease] = field(default_factory=dict)
+    _acquiring: dict[str, str] = field(default_factory=dict)
 
     @property
     def _client(self) -> Any | None:
@@ -244,29 +267,87 @@ class ThreadLockManager:
                 await watchdog
             await self._release(thread_id, run_id)
 
+    def _acquire_local_locked(self, thread_id: str, run_id: str) -> bool:
+        """Acquire a local lease; the caller must hold ``_local_lock``."""
+
+        if thread_id in self._acquiring:
+            return False
+        lease = self._leases.get(thread_id)
+        if lease is not None and (lease.run_id != run_id or lease.mode == "redis"):
+            return False
+        self._local[thread_id] = run_id
+        self._leases[thread_id] = _ThreadLease(run_id=run_id, mode="local")
+        return True
+
     async def _acquire(self, thread_id: str, run_id: str) -> bool:
         client = self._client
-        if client is None:
-            async with self._local_lock:
-                owner = self._local.get(thread_id)
-                if owner is not None and owner != run_id:
-                    return False
-                self._local[thread_id] = run_id
-                return True
+        async with self._local_lock:
+            lease = self._leases.get(thread_id)
+            if lease is not None:
+                # Preserve the old local re-entrancy for the same run.  A
+                # second Redis SET NX for the same run would not succeed.
+                return lease.run_id == run_id and lease.mode == "local"
+            if thread_id in self._acquiring:
+                return False
+            if client is None:
+                return self._acquire_local_locked(thread_id, run_id)
+            # Reserve the thread before awaiting Redis so another request for
+            # the same process cannot fall back to `_local` while SET is in
+            # flight.  The reservation never participates in ownership.
+            self._acquiring[thread_id] = run_id
         try:
-            return bool(await client.set(f"chat:lock:{thread_id}", run_id, nx=True, ex=self.ttl))
+            acquired = bool(
+                await client.set(f"chat:lock:{thread_id}", run_id, nx=True, ex=self.ttl)
+            )
         except Exception:
-            logger.warning("redis lock unavailable, falling back to process-local lock")
+            logger.warning(
+                "redis lock unavailable; falling back to best-effort process-local mutex"
+            )
             async with self._local_lock:
-                self._local[thread_id] = run_id
+                if self._acquiring.get(thread_id) != run_id:
+                    return False
+                self._acquiring.pop(thread_id, None)
+                return self._acquire_local_locked(thread_id, run_id)
+        except BaseException:
+            async with self._local_lock:
+                if self._acquiring.get(thread_id) == run_id:
+                    self._acquiring.pop(thread_id, None)
+            raise
+        try:
+            async with self._local_lock:
+                if self._acquiring.get(thread_id) != run_id:
+                    return False
+                self._acquiring.pop(thread_id, None)
+                if not acquired:
+                    return False
+                self._leases[thread_id] = _ThreadLease(run_id=run_id, mode="redis", client=client)
                 return True
+        except BaseException:
+            # Cancellation after SET returned must not leave a phantom
+            # in-flight reservation; the Redis key itself is covered by TTL.
+            async with self._local_lock:
+                if self._acquiring.get(thread_id) == run_id:
+                    self._acquiring.pop(thread_id, None)
+            raise
 
     async def _release(self, thread_id: str, run_id: str) -> None:
-        client = self._client
+        async with self._local_lock:
+            lease = self._leases.get(thread_id)
+            if lease is not None and lease.run_id == run_id:
+                self._leases.pop(thread_id, None)
+            else:
+                lease = None
+            # Local cleanup is always owner-checked and always runs under the
+            # local lock.  A Redis-mode lease never inserts into `_local`.
+            if self._local.get(thread_id) == run_id:
+                self._local.pop(thread_id, None)
+        if lease is None or lease.mode != "redis":
+            return
+        # Release the exact lease we acquired, using its original client.  If
+        # Redis is down now, the exception is swallowed and the TTL remains the
+        # fallback; a recovered/other client must not change the release mode.
+        client = lease.client
         if client is None:
-            async with self._local_lock:
-                if self._local.get(thread_id) == run_id:
-                    self._local.pop(thread_id, None)
             return
         try:
             await client.eval(_UNLOCK_LUA, 1, f"chat:lock:{thread_id}", run_id)
@@ -275,15 +356,21 @@ class ThreadLockManager:
 
     async def _renew_loop(self, thread_id: str, run_id: str, stop: asyncio.Event) -> None:
         interval = max(1.0, self.ttl / 3)
-        client = self._client
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
                 return
             except TimeoutError:
                 pass
+            async with self._local_lock:
+                lease = self._leases.get(thread_id)
+                client = (
+                    lease.client
+                    if lease is not None and lease.run_id == run_id and lease.mode == "redis"
+                    else None
+                )
             if client is None:
-                continue
+                return
             try:
                 renewed = await client.eval(
                     _RENEW_LUA, 1, f"chat:lock:{thread_id}", run_id, self.ttl

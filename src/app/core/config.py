@@ -17,6 +17,8 @@ from typing import Literal
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from src.app.__about__ import __version__
+
 # src/app/core/config.py -> src/app/core -> src/app -> src -> <repo root>
 BASE_DIR = Path(__file__).resolve().parents[3]
 
@@ -55,7 +57,7 @@ class Settings(BaseSettings):
 
     # ---------------------------------------------------------------- app
     APP_NAME: str = "闲小宝二手交易平台"
-    APP_VERSION: str = "0.2.0"
+    APP_VERSION: str = __version__
     ENVIRONMENT: Environment = "development"
     DEBUG: bool = False
     API_PREFIX: str = ""  # set to "/api/v1" to version the public surface
@@ -225,6 +227,9 @@ class Settings(BaseSettings):
     TASKS_GROUP: str = "workers"
     TASKS_MAX_ATTEMPTS: int = Field(default=3, ge=1)
     TASKS_BACKOFF_SECONDS: float = Field(default=2.0, ge=0)
+    #: Pending entries idle longer than this can be reclaimed via XAUTOCLAIM.
+    #: Set it above the longest normal task/backoff window; delivery is
+    #: at-least-once, so tasks must be idempotent (60s is only the default).
     TASKS_VISIBILITY_TIMEOUT_MS: int = Field(default=60_000, ge=1000)
 
     # --------------------------------------------------------- idempotency

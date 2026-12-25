@@ -180,6 +180,8 @@ jobs:
       # Dedicated checkpointer pool (psycopg3): the "dual-pool isolation" case.
       POSTGRES_RAW_DSN: postgresql://xjb:xjbpass@127.0.0.1:5432/xjbdb
       REDIS_URL: redis://127.0.0.1:6379/0
+      # Dedicated DB for real TaskWorker backoff/PEL-recovery integration tests.
+      TASK_WORKER_TEST_REDIS_URL: redis://127.0.0.1:6379/15
       REDIS_REQUIRED: "true"
       CHAT_API_KEY: ""
       ZHIPUAI_API_KEY: ""
@@ -232,7 +234,7 @@ jobs:
           PY
 
       - name: PostgreSQL + pgvector / chaos / adversarial security tests
-        run: pytest tests/integration/test_langgraph_pg.py tests/chaos/ tests/security/ -v
+        run: pytest tests/integration/test_approval_key_pg.py tests/integration/test_langgraph_pg.py tests/integration/test_task_worker_redis.py tests/chaos/ tests/security/ -v
 
   image:
     name: Build and publish image

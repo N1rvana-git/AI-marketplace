@@ -10,7 +10,7 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.109%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%20async-D71F00?logo=sqlalchemy&logoColor=white)](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
-[![Tests](https://img.shields.io/badge/tests-276-4C1?logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/tests-326%20passed%20%2F%204%20skipped-4C1?logo=pytest&logoColor=white)](tests/)
 [![Bandit](https://img.shields.io/badge/bandit-0%20medium%2Fhigh-2E8B57)](.github/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -39,12 +39,12 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 
 | 项目 | 实测结果 |
 | --- | --- |
-| 测试 | **276 项**（275 passed / 1 skipped） |
-| 行覆盖率 | **83.85%**（CI 门禁 ≥ 80%） |
+| 测试 | **326 passed / 4 skipped**（collected 330） |
+| 行覆盖率 | **84.36%**（CI 门禁 ≥ 80%） |
 | 静态检查 | ruff lint / ruff format / mypy 全部通过 |
 | 安全扫描 | `bandit -r src/app -ll`：**0** 中高危（4 条 LOW 为误报/刻意实现） |
 | 数据库迁移 | SQLite 上 `upgrade head` / `downgrade base` 双向通过；PostgreSQL 在 CI 中验证 |
-| CI | 质量、迁移、安全扫描、PostgreSQL + Redis 集成四个 job（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)） |
+| CI | 质量、迁移、安全扫描、PostgreSQL + Redis 集成、镜像构建五个 job（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)） |
 
 > 数字为本机（Windows + Python 3.11）实测，随提交可能变化；以 CI 输出为准。
 
@@ -63,7 +63,7 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 | 短期记忆 | 早期消息压缩为 `BuyerMemory`，写入 System Prompt 的固定槽位，保持前缀稳定 |
 | 双运行时 | Native 工具循环 + 可选 LangGraph 状态机；两者共用同一套 SSE 契约、工具与 HITL 审批表 |
 | 人工审批 | 高额订单挂起；审批通过后由审批服务在**一个事务内**完成下单与状态收口，避免重复扣库存 |
-| 离线评测 | [eval_harness.py](src/app/modules/chat/eval_harness.py) 提供 Golden Cases、指标计算与 CLI，可本地复跑 |
+| 离线评测 | [eval_harness.py](src/app/modules/chat/eval_harness.py) 仅做离线确定性前置检查（`scope: offline_deterministic_prechecks_only`）；不调用 LLM、不访问数据库、不验证线上提示词注入拦截、真实 HITL 执行或订单幂等，PASS 不是安全审计结论；提供 Golden Cases、检查指标与 CLI 供本地复跑 |
 
 ### 交易与平台后端
 
@@ -165,6 +165,10 @@ pip install -r requirements-ai.txt          # 视觉模型 / 浏览器能力
 pip install -r requirements-langgraph.txt   # LangGraph 运行时 + PG checkpointer
 ```
 
+上述范围清单用于开发安装，按版本范围解析；Docker 镜像实际安装的是由 `uv.lock`
+导出的 `requirements.lock.txt` / `requirements-ai.lock.txt` / `requirements-langgraph.lock.txt`，
+并通过 `--require-hashes` 校验。
+
 ### 2. 配置环境变量
 
 ```bash
@@ -239,7 +243,7 @@ Compose 包含 PostgreSQL、Redis、迁移服务、API 与 worker。生产环境
 ## 质量与安全
 
 ```bash
-pytest                       # 276 项
+pytest                       # 326 passed / 4 skipped
 pytest --cov                 # 覆盖率门禁 80%
 ruff check src/app tests
 ruff format --check src/app tests
@@ -250,22 +254,23 @@ bandit -r src/app -ll
 本机实测：
 
 ```text
-275 passed, 1 skipped
-TOTAL coverage: 83.85% (Required 80.0% reached)
+326 passed, 4 skipped
+TOTAL coverage: 84.36% (Required 80.0% reached)
 ruff check: All checks passed!
-ruff format --check: 123 files already formatted
+ruff format --check: 129 files already formatted
 mypy: Success: no issues found in 82 source files
 bandit -ll: No issues identified (Medium 0 / High 0)
 ```
 
-CI 中的四个 job：
+CI 中的五个 job：
 
 | Job | 内容 |
 | --- | --- |
 | quality | ruff lint / format、mypy、pytest + 覆盖率 80% |
 | migrations | SQLite 上 `upgrade head` + `downgrade base` |
 | security | `bandit -r src/app -ll` + `pip-audit`（生产依赖可操作项门禁，报告作为 artifact） |
-| integration-postgres | `pgvector/pgvector:pg16` + `redis:7-alpine`，`alembic upgrade head` 后跑 LangGraph / chaos / security 测试 |
+| integration-postgres | `pgvector/pgvector:pg16` + `redis:7-alpine`，`alembic upgrade head` 后运行 `test_langgraph_pg.py`（真实 PG checkpointer）、`test_approval_key_pg.py`（真实 PostgreSQL）与 `test_task_worker_redis.py`（专用真实 Redis DB）；`tests/chaos/`、`tests/security/` 及其余默认 app 夹具仍由 conftest 固定为内存 SQLite / 无 Redis 降级 |
+| image | push 时在前面四个 job 成功后构建并推送 GHCR 镜像 |
 
 仓库还附带 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)，按 Tier 1/2/3 标注风险等级，
 要求并发幂等、IDOR/PII、迁移回滚与测试反作弊（`git diff -- tests/`）逐项确认。
@@ -350,7 +355,7 @@ GET  /health/ready                就绪
 - AI 能力依赖外部 LLM / embedding 服务，结果具有不确定性，工具调用做了白名单与校验但不保证零幻觉；
 - Redis 是单点可选依赖，进程内降级只适用于单副本场景；
 - 本地测试以 SQLite 为主，PostgreSQL 的并发与 pgvector 行为在 CI 的临时服务容器中验证，二者仍有差异；
-- 视觉模型（Chinese-CLIP）体积较大，默认关闭，首次加载需要联网下载权重；
+- 视觉模型（Chinese-CLIP）是否启用由 `VISION_ENABLED` 配置开关控制（`Settings` 当前默认 `True`，`.env.example` 同值；Docker Compose 默认不覆盖该值）；是否可用还取决于可选的 `torch` / `transformers` 依赖及模型加载与运行时可用性。未安装可选 AI 依赖或模型不可用时相关能力不可用并优雅降级（Compose 默认 `INSTALL_AI=0`，基础镜像不预装这些依赖），首次加载需要联网下载权重；
 - 未实现支付、退款、发票、多租户隔离与数据合规能力。
 
 ---

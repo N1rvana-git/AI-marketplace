@@ -88,10 +88,29 @@ def isoformat_utc(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat()
 
 
-def _key(thread_id: str, action: str, payload: dict[str, Any]) -> str:
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    digest = hashlib.sha256(f"{thread_id}\x00{action}\x00{blob}".encode()).hexdigest()[:40]
-    return f"approval:{thread_id}:{action}:{digest}"
+def _key(
+    *,
+    user_id: int,
+    thread_id: str,
+    action: str,
+    payload: dict[str, Any],
+) -> str:
+    """Return a stable, fixed-length storage key for a logical approval identity."""
+
+    payload_json = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    material = json.dumps(
+        [user_id, thread_id, action, payload_json],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return f"approval:v2:{digest}"
 
 
 async def request_approval(
@@ -114,7 +133,7 @@ async def request_approval(
     timeout or execution failure always produces a brand-new pending row.
     """
 
-    key = _key(thread_id, action, payload)
+    key = _key(user_id=user_id, thread_id=thread_id, action=action, payload=payload)
     existing = await _find_active_pending(
         session, thread_id=thread_id, user_id=user_id, action=action, payload=payload
     )

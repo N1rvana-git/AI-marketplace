@@ -52,6 +52,7 @@ from src.app.modules.users.models import UserModel
 logger = get_logger(__name__)
 
 _TERMINAL_EVENTS = frozenset({"done", "error", "aborted", "interrupt_required"})
+_PENDING_APPROVAL_REPLY = "当前会话有待处理的人工审批，请先完成审批后再继续对话。"
 
 #: Injected by the HTTP layer so the service can detect a gone client without
 #: knowing anything about Starlette/FastAPI request objects.
@@ -246,19 +247,33 @@ class ChatService:
                 )
             )
             parts: list[str] = []
-            async for event in self.deps.runtime.run(
-                user_id=user.id,
-                user_name=user.username,
-                thread_id=thread_id,
-                messages=messages,
-                cancel_event=asyncio.Event(),
-            ):
-                if event.type == "token":
-                    parts.append(str(event.data.get("text", "")))
-                elif event.type == "interrupt_required":
-                    parts.append(str(event.data.get("message", "")))
-                elif event.type == "error":
-                    parts.append(str(event.data.get("message", "AI 服务暂时不可用")))
+            try:
+                async for event in self.deps.runtime.run(
+                    user_id=user.id,
+                    user_name=user.username,
+                    thread_id=thread_id,
+                    messages=messages,
+                    cancel_event=asyncio.Event(),
+                ):
+                    if event.type == "token":
+                        parts.append(str(event.data.get("text", "")))
+                    elif event.type == "interrupt_required":
+                        parts.append(str(event.data.get("message", "")))
+                    elif event.type == "error":
+                        parts.append(str(event.data.get("message", "AI 服务暂时不可用")))
+            except ConflictError as exc:
+                pending_interrupts = _matching_pending_interrupts(exc, thread_id)
+                if pending_interrupts is None:
+                    raise
+                logger.info(
+                    "chat completion adapted pending approval conflict",
+                    extra=log_extra(
+                        event="chat_complete_pending_approval_adapted",
+                        thread_id=thread_id,
+                        interrupt_count=len(pending_interrupts),
+                    ),
+                )
+                parts = [_PENDING_APPROVAL_REPLY]
 
             reply = "".join(parts).strip() or "抱歉，我暂时没能理解您的需求，可以再描述一下吗？"
             async with self.deps.database.session() as session:
@@ -643,6 +658,17 @@ async def _client_gone(check: DisconnectCheck | None) -> bool:
     except Exception:
         # Test transports (and some servers) do not implement is_disconnected.
         return False
+
+
+def _matching_pending_interrupts(exc: ConflictError, thread_id: str) -> list[Any] | None:
+    """Return interrupts only for the runtime's exact pending-approval conflict."""
+
+    if exc.details.get("thread_id") != thread_id:
+        return None
+    interrupts = exc.details.get("interrupts")
+    if not isinstance(interrupts, list) or not interrupts:
+        return None
+    return interrupts
 
 
 def new_thread_id(user_id: int) -> str:

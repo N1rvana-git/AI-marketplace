@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from src.app.core.exceptions import ApprovalRequiredError, BusinessRuleViolation, OutOfStockError
 from src.app.modules.chat import approvals
 from src.app.modules.chat.models import AgentApproval
@@ -20,6 +24,14 @@ async def _user(session, email: str):
     user = await users_repository.get_by_email(session, email)
     assert user is not None
     return user
+
+
+def _legacy_approval_key(thread_id: str, action: str, payload: dict) -> str:
+    """Build the pre-v2 key only for seeding and asserting legacy rows."""
+
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    digest = hashlib.sha256(f"{thread_id}\x00{action}\x00{blob}".encode()).hexdigest()[:40]
+    return f"approval:{thread_id}:{action}:{digest}"
 
 
 @pytest.mark.asyncio
@@ -463,6 +475,84 @@ async def test_rejected_approval_is_replaced_by_a_new_pending_row(
 
 
 @pytest.mark.asyncio
+async def test_rejected_approval_with_64_char_thread_gets_a_new_bounded_pending_row(
+    client: AsyncClient,
+    started_app,
+    auth_headers: dict[str, str],
+    second_user_headers: dict[str, str],
+) -> None:
+    """An identical retry after rejection must create a bounded replacement row."""
+
+    created = await create_listing(client, auth_headers, price=1500.0, inventory=2)
+    container = started_app.state.container
+    thread_id = "u2:" + "a" * 61
+    assert len(thread_id) == 64
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        buyer_id = buyer.id
+
+    payload = {
+        "item_id": created["id"],
+        "item_name": created["name"],
+        "quantity": 1,
+        "unit_price": 1500.0,
+        "amount": 1500.0,
+        "threshold": container.settings.AGENT_APPROVAL_THRESHOLD,
+        "address": "上海市浦东新区联调路 1 号",
+    }
+
+    async def request_again() -> AgentApproval:
+        async with container.database.session() as session:
+            return await approvals.request_approval(
+                session,
+                thread_id=thread_id,
+                user_id=buyer_id,
+                action="create_order",
+                payload=dict(payload),
+                reason="超过自动授权额度",
+                settings=container.settings,
+            )
+
+    first = await request_again()
+    assert first.status == "pending"
+    assert first.idempotency_key.startswith("approval:v2:")
+    assert len(first.idempotency_key) == 76
+
+    reused = await request_again()
+    assert reused.id == first.id
+    assert reused.status == "pending"
+    assert reused.idempotency_key == first.idempotency_key
+
+    rejected = await client.post(
+        f"/items/ai/threads/{thread_id}/resume",
+        json={"approved": False, "approval_id": first.id},
+        headers=second_user_headers,
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["status"] == "rejected"
+
+    async with container.database.session() as session:
+        old = await session.get(AgentApproval, first.id)
+        assert old is not None
+        assert old.status == "rejected"
+
+    fresh = await request_again()
+    assert fresh.id != first.id
+    assert fresh.status == "pending"
+    assert fresh.idempotency_key != first.idempotency_key
+    assert fresh.idempotency_key.startswith("approval:v2:")
+    assert len(fresh.idempotency_key) == 85
+
+    async with container.database.session() as session:
+        old = await session.get(AgentApproval, first.id)
+        assert old is not None
+        assert old.status == "rejected"
+        pending = await approvals.list_pending(session, thread_id, user_id=buyer_id)
+        assert [item.id for item in pending] == [fresh.id]
+
+
+@pytest.mark.asyncio
 async def test_expired_pending_approval_is_closed_before_being_replaced(
     client: AsyncClient,
     started_app,
@@ -508,6 +598,129 @@ async def test_expired_pending_approval_is_closed_before_being_replaced(
         old = await session.get(AgentApproval, first_id)
         assert old is not None
         assert old.status == "expired"
+
+
+@pytest.mark.asyncio
+async def test_legacy_pending_approval_is_reused_without_key_upgrade(
+    client: AsyncClient,
+    started_app,
+    second_user_headers: dict[str, str],
+) -> None:
+    container = started_app.state.container
+    thread_id = "u2:legacy-pending"
+    action = "create_order"
+    payload = {"item_id": 1, "quantity": 1, "address": "上海市浦东新区联调路 1 号"}
+    legacy_key = _legacy_approval_key(thread_id, action, payload)
+    assert legacy_key.startswith(f"approval:{thread_id}:{action}:")
+    assert len(legacy_key.rsplit(":", 1)[1]) == 40
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        legacy = AgentApproval(
+            thread_id=thread_id,
+            idempotency_key=legacy_key,
+            user_id=buyer.id,
+            action=action,
+            status="pending",
+            payload=json.dumps(payload, ensure_ascii=False),
+            reason="旧版待审批",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(legacy)
+        await session.commit()
+        await session.refresh(legacy)
+        legacy_id = legacy.id
+
+    async with container.database.session() as session:
+        reused = await approvals.request_approval(
+            session,
+            thread_id=thread_id,
+            user_id=buyer.id,
+            action=action,
+            payload=dict(payload),
+            reason="相同身份的再次请求",
+            settings=container.settings,
+        )
+        assert reused.id == legacy_id
+        assert reused.status == "pending"
+        assert reused.idempotency_key == legacy_key
+        rows = (
+            (
+                await session.execute(
+                    select(AgentApproval).where(AgentApproval.thread_id == thread_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [row.id for row in rows] == [legacy_id]
+        assert [row.id for row in await approvals.list_pending(session, thread_id)] == [legacy_id]
+
+
+@pytest.mark.asyncio
+async def test_legacy_rejected_approval_does_not_block_v2_pending_row(
+    client: AsyncClient,
+    started_app,
+    second_user_headers: dict[str, str],
+) -> None:
+    container = started_app.state.container
+    thread_id = "u2:legacy-rejected"
+    action = "create_order"
+    payload = {"item_id": 2, "quantity": 1, "address": "上海市浦东新区联调路 1 号"}
+    legacy_key = _legacy_approval_key(thread_id, action, payload)
+    decided_at = datetime.now(UTC) - timedelta(minutes=5)
+
+    async with container.database.session() as session:
+        buyer = await _user(session, "buyer2@example.com")
+        legacy = AgentApproval(
+            thread_id=thread_id,
+            idempotency_key=legacy_key,
+            user_id=buyer.id,
+            action=action,
+            status="rejected",
+            payload=json.dumps(payload, ensure_ascii=False),
+            reason="旧版已拒绝",
+            decision_comment="旧版人工拒绝",
+            decided_at=decided_at,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(legacy)
+        await session.commit()
+        await session.refresh(legacy)
+        legacy_id = legacy.id
+
+    async with container.database.session() as session:
+        fresh = await approvals.request_approval(
+            session,
+            thread_id=thread_id,
+            user_id=buyer.id,
+            action=action,
+            payload=dict(payload),
+            reason="旧记录被拒后重新申请",
+            settings=container.settings,
+        )
+        assert fresh.id != legacy_id
+        assert fresh.status == "pending"
+        assert fresh.idempotency_key.startswith("approval:v2:")
+        assert len(fresh.idempotency_key) == 76
+        assert re.fullmatch(r"approval:v2:[0-9a-f]{64}", fresh.idempotency_key)
+
+        old = await session.get(AgentApproval, legacy_id)
+        assert old is not None
+        assert old.status == "rejected"
+        assert old.idempotency_key == legacy_key
+        assert old.decision_comment == "旧版人工拒绝"
+        rows = (
+            (
+                await session.execute(
+                    select(AgentApproval).where(AgentApproval.thread_id == thread_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert {row.id for row in rows} == {legacy_id, fresh.id}
+        assert [row.id for row in await approvals.list_pending(session, thread_id)] == [fresh.id]
 
 
 @pytest.mark.asyncio

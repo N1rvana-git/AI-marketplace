@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xianxiaobao-fastapi"
-version = "0.2.0"
+dynamic = ["version"]
 description = "闲小宝二手交易平台 - FastAPI 工业级后端（模块化单体 + 异步 LLM/SSE + 可观测性）"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -57,8 +57,8 @@ dev = [
   "httpx>=0.26",
 ]
 
-[project.urls]
-Documentation = "https://github.com/your-org/xianxiaobao-fastapi/blob/main/docs/ARCHITECTURE.md"
+[tool.hatch.version]
+path = "src/app/__about__.py"
 
 [tool.hatch.build.targets.wheel]
 # The top-level import package is literally named `src` (historical layout).

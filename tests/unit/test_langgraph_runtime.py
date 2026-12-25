@@ -255,6 +255,207 @@ async def test_new_message_while_interrupted_is_rejected(
 
 
 @pytest.mark.asyncio
+async def test_chat_service_complete_adapts_pending_approval_conflict(
+    started_app: Any,
+    settings: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Feishu's non-streaming completion degrades a real pending interrupt.
+
+    The first turn runs the real graph/tool/approval path and leaves a pending
+    row.  The second turn must return and persist a readable notice without
+    invoking the model, while all purchase state and the runtime conflict
+    contract remain untouched.
+    """
+
+    import logging
+
+    from sqlalchemy import func, select
+    from src.app.core.idempotency import InMemoryIdempotencyStore
+    from src.app.modules.chat.models import (
+        APPROVAL_PENDING,
+        AgentApproval,
+        ChatRecord,
+    )
+    from src.app.modules.chat.service import ChatDeps, ChatService
+    from src.app.modules.chat.stream import InMemoryStreamBuffer, ThreadLockManager
+    from src.app.modules.items.models import ItemModel
+    from src.app.modules.orders.models import OrderModel
+    from src.app.modules.users.models import UserModel
+
+    container = started_app.state.container
+    async with container.database.session() as session:
+        seller = UserModel(
+            email="graph-pending-seller@example.com",
+            username="graph-pending-seller",
+            hashed_password="x",
+        )
+        session.add(seller)
+        await session.flush()
+        buyer = UserModel(
+            email="graph-pending-buyer@example.com",
+            username="graph-pending-buyer",
+            hashed_password="x",
+        )
+        session.add(buyer)
+        await session.flush()
+        item = ItemModel(
+            name="高价测试相机",
+            price=1500.0,
+            inventory=2,
+            owner_id=seller.id,
+        )
+        session.add(item)
+        await session.commit()
+        await session.refresh(buyer)
+        await session.refresh(item)
+        buyer_id = buyer.id
+        listing_id = item.id
+
+    runtime = await _runtime(
+        started_app,
+        settings,
+        [
+            _tool_call_message(listing_id),
+            AIMessage(content="这条后续回复不应被调用。"),
+        ],
+    )
+    assert isinstance(runtime.model, ScriptedModel)
+    model = runtime.model
+    service = ChatService(
+        deps=ChatDeps(
+            settings=settings,
+            database=container.database,
+            runtime=runtime,
+            buffer=InMemoryStreamBuffer(),
+            locks=ThreadLockManager(redis_manager=None),
+            idempotency=InMemoryIdempotencyStore(),
+        )
+    )
+    thread_id = f"u{buyer_id}:feishu"
+
+    first_reply = await service.complete(
+        buyer,
+        thread_id=thread_id,
+        message="帮我下单这台相机，地址是上海市浦东新区测试路 1 号",
+    )
+    assert "人工审核" in first_reply
+    assert model.calls == 1
+
+    async with container.database.session() as session:
+        pending_before = await approvals.list_pending(session, thread_id, user_id=buyer_id)
+        approval_rows_before = list(
+            (
+                await session.execute(
+                    select(AgentApproval)
+                    .where(AgentApproval.thread_id == thread_id)
+                    .order_by(AgentApproval.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        approval_snapshot_before = [
+            (
+                row.id,
+                row.status,
+                row.payload,
+                row.expires_at,
+                row.resolved_order_id,
+                row.decided_at,
+            )
+            for row in approval_rows_before
+        ]
+        order_count_before = await session.scalar(select(func.count()).select_from(OrderModel))
+        item_before = await session.get(ItemModel, listing_id)
+        assert len(pending_before) == 1
+        assert pending_before[0].status == APPROVAL_PENDING
+        assert order_count_before == 0
+        assert item_before is not None
+        assert item_before.inventory == 2
+
+    second_message = "审批还没处理，我现在还能问别的吗？"
+    with caplog.at_level(logging.INFO, logger="src.app.modules.chat.service"):
+        second_reply = await service.complete(
+            buyer,
+            thread_id=thread_id,
+            message=second_message,
+        )
+
+    assert "待处理" in second_reply
+    assert "审批" in second_reply
+    assert second_reply != first_reply
+    assert model.calls == 1
+
+    async with container.database.session() as session:
+        pending_after = await approvals.list_pending(session, thread_id, user_id=buyer_id)
+        approval_rows_after = list(
+            (
+                await session.execute(
+                    select(AgentApproval)
+                    .where(AgentApproval.thread_id == thread_id)
+                    .order_by(AgentApproval.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        approval_snapshot_after = [
+            (
+                row.id,
+                row.status,
+                row.payload,
+                row.expires_at,
+                row.resolved_order_id,
+                row.decided_at,
+            )
+            for row in approval_rows_after
+        ]
+        order_count_after = await session.scalar(select(func.count()).select_from(OrderModel))
+        item_after = await session.get(ItemModel, listing_id)
+        chat_records = list(
+            (
+                await session.execute(
+                    select(ChatRecord)
+                    .where(ChatRecord.thread_id == thread_id)
+                    .order_by(ChatRecord.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        assert len(pending_after) == 1
+        assert pending_after[0].id == pending_before[0].id
+        assert approval_snapshot_after == approval_snapshot_before
+        assert order_count_after == 0
+        assert item_after is not None
+        assert item_after.inventory == 2
+
+    assert [record.role for record in chat_records] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert chat_records[0].content.startswith("帮我下单这台相机")
+    assert chat_records[1].content == first_reply
+    assert chat_records[2].content == second_message
+    assert chat_records[3].content == second_reply
+
+    adapted_logs = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "chat_complete_pending_approval_adapted"
+    ]
+    assert len(adapted_logs) == 1
+    assert adapted_logs[0].levelname == "INFO"
+    assert adapted_logs[0].exc_info is None
+    assert getattr(adapted_logs[0], "thread_id", None) == thread_id
+    assert getattr(adapted_logs[0], "interrupt_count", None) == 1
+
+
+@pytest.mark.asyncio
 async def test_chat_service_resume_continues_the_graph(
     client: Any, started_app: Any, settings: Any, auth_headers: dict[str, str]
 ) -> None:

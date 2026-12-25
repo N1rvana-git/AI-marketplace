@@ -2,8 +2,10 @@
 
 The previous module imported PyTorch + Transformers at import time, which meant
 every API process downloaded/loaded ~600 MB *before serving traffic* (and tests
-paid the same cost).  Here the model is loaded on first use, inside a lock, and
-all inference runs in a worker thread so the event loop is never blocked.
+paid the same cost).  Here the model is loaded on first use by one shared
+asyncio task whose blocking body runs in a worker thread; inference also runs
+in worker threads so the event loop is never blocked.  Callers time out their
+own wait without cancelling the shared cold load.
 """
 
 from __future__ import annotations
@@ -11,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 from src.app.core.config import Settings
 from src.app.core.exceptions import FeatureUnavailableError, ValidationError
@@ -20,6 +23,7 @@ from src.app.core.logging import get_logger
 logger = get_logger(__name__)
 
 _COMMIT_SHA_HEX = frozenset("0123456789abcdef")
+_T = TypeVar("_T")
 
 
 def _is_commit_sha(value: str) -> bool:
@@ -36,6 +40,7 @@ class VisionService:
         self._device: str = "cpu"
         self._lock = threading.Lock()
         self._load_error: str | None = None
+        self._load_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------- loading
     def _ensure_loaded(self) -> None:
@@ -84,27 +89,115 @@ class VisionService:
                     details={"reason": self._load_error},
                 ) from exc
 
+    # ----------------------------------------------------- async cold load
+    def _handle_load_task_done(self, task: asyncio.Task[None]) -> None:
+        """Always consume and record a shared load failure.
+
+        The first caller may already have timed out and stopped awaiting the
+        task, so without this callback a later failure could be reported as an
+        unhandled task exception.  Awaiting the task still receives the same
+        exception; retrieving it here only marks it as observed.
+        """
+
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None:
+            return
+        if self._load_error is None:
+            self._load_error = (str(exc) or type(exc).__name__)[:300]
+        logger.warning("vision model background load failed: %s", exc)
+
+    def _get_or_start_load_task(self) -> asyncio.Task[None]:
+        """Return the one shared cold-load task, creating it once on demand."""
+
+        if self._load_task is None:
+            task = asyncio.create_task(
+                asyncio.to_thread(self._ensure_loaded),
+                name="vision-model-cold-load",
+            )
+            self._load_task = task
+            task.add_done_callback(self._handle_load_task_done)
+        return self._load_task
+
+    async def _await_model_loaded(self) -> None:
+        """Wait for the shared model load under this caller's deadline.
+
+        ``shield`` keeps a caller timeout from cancelling the only load
+        attempt.  A timed-out waiter becomes a controlled 503 error; the load
+        itself keeps running and publishes the model once it succeeds.
+        """
+
+        if self._model is not None:
+            return
+        if not self.settings.VISION_ENABLED:
+            raise FeatureUnavailableError("Vision features are disabled (VISION_ENABLED=false)")
+        if self._load_error is not None:
+            raise FeatureUnavailableError(f"Vision model unavailable: {self._load_error}")
+
+        task = self._get_or_start_load_task()
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(task),
+                timeout=self.settings.VISION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise FeatureUnavailableError(
+                "Vision model load timed out",
+                details={"timeout_seconds": self.settings.VISION_TIMEOUT_SECONDS},
+            ) from exc
+        except FeatureUnavailableError:
+            raise
+        except Exception as exc:
+            reason = (str(exc) or type(exc).__name__)[:300]
+            if self._load_error is None:
+                self._load_error = reason
+            raise FeatureUnavailableError(
+                "Vision model is not available in this deployment",
+                details={"reason": self._load_error},
+            ) from exc
+
     # ----------------------------------------------------------- inference
+    async def _await_inference(self, computation: Awaitable[_T], *, stage: str) -> _T:
+        """Map only this inference wait's timeout to a controlled 503."""
+
+        try:
+            return await asyncio.wait_for(
+                computation,
+                timeout=self.settings.VISION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise FeatureUnavailableError(
+                "Vision inference timed out",
+                details={
+                    "timeout_seconds": self.settings.VISION_TIMEOUT_SECONDS,
+                    "stage": stage,
+                },
+            ) from exc
+
     async def image_embedding(self, image_bytes: bytes) -> list[float]:
         self._validate_image(image_bytes)
-        return await asyncio.wait_for(
+        await self._await_model_loaded()
+        return await self._await_inference(
             asyncio.to_thread(self._image_embedding_sync, image_bytes),
-            timeout=self.settings.VISION_TIMEOUT_SECONDS,
+            stage="image_embedding",
         )
 
     async def text_embedding(self, text: str) -> list[float]:
         if not text.strip():
             raise ValidationError("Text must not be empty")
-        return await asyncio.wait_for(
+        await self._await_model_loaded()
+        return await self._await_inference(
             asyncio.to_thread(self._text_embedding_sync, text),
-            timeout=self.settings.VISION_TIMEOUT_SECONDS,
+            stage="text_embedding",
         )
 
     async def predict_tags(self, image_bytes: bytes, candidates: list[str]) -> list[str]:
         self._validate_image(image_bytes)
-        return await asyncio.wait_for(
+        await self._await_model_loaded()
+        return await self._await_inference(
             asyncio.to_thread(self._predict_tags_sync, image_bytes, candidates),
-            timeout=self.settings.VISION_TIMEOUT_SECONDS,
+            stage="predict_tags",
         )
 
     @property
@@ -127,7 +220,7 @@ class VisionService:
             raise ValidationError("Image payload is too large")
 
     def _image_embedding_sync(self, image_bytes: bytes) -> list[float]:
-        self._ensure_loaded()
+        # The async entry point awaited the shared load before scheduling this.
         processor, model = self._require_model()
         import torch
         from PIL import Image
@@ -140,7 +233,7 @@ class VisionService:
         return list(features.squeeze().cpu().tolist())
 
     def _text_embedding_sync(self, text: str) -> list[float]:
-        self._ensure_loaded()
+        # The async entry point awaited the shared load before scheduling this.
         processor, model = self._require_model()
         import torch
 
@@ -151,7 +244,7 @@ class VisionService:
         return list(features.squeeze().cpu().tolist())
 
     def _predict_tags_sync(self, image_bytes: bytes, candidates: list[str]) -> list[str]:
-        self._ensure_loaded()
+        # The async entry point awaited the shared load before scheduling this.
         processor, model = self._require_model()
         import torch
         from PIL import Image

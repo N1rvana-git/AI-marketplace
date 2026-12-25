@@ -3899,7 +3899,6 @@ wheels = [
 
 [[package]]
 name = "xianxiaobao-fastapi"
-version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
@@ -3986,7 +3985,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'ai'", specifier = ">=4.40" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.27,<1.0" },
 ]
-provides-extras = ["ai", "langgraph", "dev"]
+provides-extras = ["ai", "dev", "langgraph"]
 
 [[package]]
 name = "xxhash"
