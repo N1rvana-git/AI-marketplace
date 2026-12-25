@@ -22,7 +22,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -368,7 +368,8 @@ async def decide(
         .values(status=APPROVAL_APPROVED, resolved_order_id=result.order.id)
         .execution_options(synchronize_session=False)
     )
-    if write.rowcount != 1:
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    if cast(Any, write).rowcount != 1:
         # The row left ``executing`` while we were executing (the reconciler won
         # the race).  Discard the flushed order and the stock decrement together:
         # committing them would be an order nobody is allowed to accept.
@@ -420,7 +421,8 @@ async def expire_stale(session: AsyncSession, *, now: datetime | None = None) ->
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    count = int(result.rowcount or 0)
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    count = int(cast(Any, result).rowcount or 0)
     if count:
         logger.info("expired stale approvals", extra={"ctx_count": count})
     return count
@@ -594,7 +596,7 @@ async def _mark_pending_expired(session: AsyncSession, approval: AgentApproval) 
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    if result.rowcount != 1:
+    if cast(Any, result).rowcount != 1:
         logger.info(
             "pending approval changed before it could be expired",
             extra={"ctx_approval_id": approval.id},
@@ -653,7 +655,7 @@ async def _claim(
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return bool(result.rowcount == 1)
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def _cas_executing(session: AsyncSession, approval_id: int, values: dict[str, Any]) -> bool:
@@ -670,7 +672,7 @@ async def _cas_executing(session: AsyncSession, approval_id: int, values: dict[s
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return bool(result.rowcount == 1)
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def _set_status(

@@ -40,7 +40,7 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 | 项目 | 实测结果 |
 | --- | --- |
 | 测试 | **326 passed / 4 skipped**（collected 330） |
-| 行覆盖率 | **84.36%**（CI 门禁 ≥ 80%） |
+| 行覆盖率 | **84.39%**（CI 门禁 ≥ 80%） |
 | 静态检查 | ruff lint / ruff format / mypy 全部通过 |
 | 安全扫描 | `bandit -r src/app -ll`：**0** 中高危（4 条 LOW 为误报/刻意实现） |
 | 数据库迁移 | SQLite 上 `upgrade head` / `downgrade base` 双向通过；PostgreSQL 在 CI 中验证 |
@@ -255,7 +255,7 @@ bandit -r src/app -ll
 
 ```text
 326 passed, 4 skipped
-TOTAL coverage: 84.36% (Required 80.0% reached)
+TOTAL coverage: 84.39% (Required 80.0% reached)
 ruff check: All checks passed!
 ruff format --check: 129 files already formatted
 mypy: Success: no issues found in 82 source files

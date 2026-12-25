@@ -21,7 +21,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import delete, desc, select
 
@@ -129,7 +129,8 @@ class ChatService:
                 stmt = stmt.where(ChatRecord.thread_id == thread_id)
             result = await session.execute(stmt)
             await session.commit()
-        deleted = int(result.rowcount or 0)
+        # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+        deleted = int(cast(Any, result).rowcount or 0)
         logger.info(
             "chat history cleared", extra=log_extra(event="chat_history_cleared", deleted=deleted)
         )

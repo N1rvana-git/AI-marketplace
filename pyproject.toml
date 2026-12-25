@@ -25,7 +25,7 @@ dependencies = [
   "passlib>=1.7.4,<2.0",
   "bcrypt>=3.2,<5.0",
   "python-multipart>=0.0.9",
-  "cryptography>=42,<47",
+  "cryptography>=50.0.0,<51",
   "pgvector>=0.2.5,<1.0",
   "numpy>=1.26,<3.0",
 ]
@@ -120,6 +120,7 @@ module = [
   "asyncpg.*",
   "torch.*",
   "transformers.*",
+  "PIL.*",
   "playwright.*",
   "passlib.*",
   "jwt.*",

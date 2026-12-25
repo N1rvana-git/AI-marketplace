@@ -81,8 +81,6 @@ async def test_duplicate_event_is_processed_once(
 ) -> None:
     """Feishu retries the webhook; message_id makes processing idempotent."""
 
-    import asyncio
-
     await client.post("/feishu/bind", json={"open_id": "ou_dup"}, headers=auth_headers)
     payload = {
         "token": VERIFICATION_TOKEN,
@@ -100,13 +98,13 @@ async def test_duplicate_event_is_processed_once(
     second = await client.post("/feishu/webhook", json=payload)
     assert first.status_code == 200 and second.status_code == 200
 
-    for _ in range(100):
-        history = await client.get(
-            "/items/ai/history", params={"thread_id": "u1:feishu"}, headers=auth_headers
-        )
-        if len(history.json()) >= 2:
-            break
-        await asyncio.sleep(0.02)
+    # The eager dispatcher runs the turn as a background task.  Wait for it
+    # before reading: polling concurrently would share the in-memory SQLite
+    # connection between the writer's commits and the reader's transaction.
+    await started_app.state.container.dispatcher.drain()
+    history = await client.get(
+        "/items/ai/history", params={"thread_id": "u1:feishu"}, headers=auth_headers
+    )
     # user + assistant, exactly once despite two deliveries
     assert len(history.json()) == 2
 
@@ -130,14 +128,10 @@ async def test_bound_user_message_writes_chat_history(
     )
     assert response.status_code == 200
 
-    # The eager dispatcher runs the task in-process; give it a moment to finish.
-    import asyncio
-
-    for _ in range(50):
-        history = await client.get(
-            "/items/ai/history", params={"thread_id": "u1:feishu"}, headers=auth_headers
-        )
-        if len(history.json()) >= 1:
-            break
-        await asyncio.sleep(0.02)
+    # Wait for the eager task instead of reading the shared SQLite connection
+    # while the chat turn is still committing its records.
+    await started_app.state.container.dispatcher.drain()
+    history = await client.get(
+        "/items/ai/history", params={"thread_id": "u1:feishu"}, headers=auth_headers
+    )
     assert history.json()[0]["role"] == "user"
