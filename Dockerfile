@@ -1,9 +1,10 @@
 # Multi-stage image for the API (and, with a different command, the worker).
 #
 # Design notes:
-# * `uv` resolves/installs an order of magnitude faster than pip and respects
-#   the same requirements file.
-# * heavy AI extras are opt-in via `--build-arg INSTALL_AI=1`.
+# * `uv` installs the hash-locked runtime exports generated from `uv.lock`; the
+#   range files remain human-readable development/upgrade inputs.
+# * Heavy AI and LangGraph extras are opt-in via `--build-arg INSTALL_AI=1`
+#   and `--build-arg INSTALL_LANGGRAPH=1`.
 # * NO database migration in CMD. `alembic upgrade head` belongs to the deploy
 #   pipeline (docker compose `migrate` service / K8s Job); N replicas racing the
 #   same migration corrupts the schema.
@@ -18,16 +19,18 @@ ENV PIP_NO_CACHE_DIR=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-COPY --from=ghcr.io/astral-sh/uv:0.4.30 /uv /bin/uv
+# Match the repository uv. The former 0.4.30 builder rejects the lock-exported
+# CUDA requirements (cuda-pathfinder) in --require-hashes mode.
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /bin/uv
 
 WORKDIR /app
-COPY requirements.txt requirements-ai.txt requirements-langgraph.txt ./
+COPY requirements.lock.txt requirements-ai.lock.txt requirements-langgraph.lock.txt ./
 
 ARG INSTALL_AI=0
 ARG INSTALL_LANGGRAPH=0
-RUN uv pip install --system -r requirements.txt \
-    && if [ "$INSTALL_AI" = "1" ]; then uv pip install --system -r requirements-ai.txt; fi \
-    && if [ "$INSTALL_LANGGRAPH" = "1" ]; then uv pip install --system -r requirements-langgraph.txt; fi
+RUN uv pip install --system --require-hashes -r requirements.lock.txt \
+    && if [ "$INSTALL_AI" = "1" ]; then uv pip install --system --require-hashes -r requirements-ai.lock.txt; fi \
+    && if [ "$INSTALL_LANGGRAPH" = "1" ]; then uv pip install --system --require-hashes -r requirements-langgraph.lock.txt; fi
 
 COPY . .
 RUN python -m compileall -q src

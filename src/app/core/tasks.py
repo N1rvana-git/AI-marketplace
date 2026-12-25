@@ -216,9 +216,25 @@ def build_dispatcher(
     return RedisStreamDispatcher(settings, redis_manager, fallback=eager)
 
 
+def _message_key(message_id: Any) -> str:
+    return message_id.decode() if isinstance(message_id, bytes) else str(message_id)
+
+
 @dataclass
 class TaskWorker:
-    """Consumes the task stream in a separate process (``python -m src.worker``)."""
+    """Redis Streams consumer with at-least-once delivery.
+
+    A retryable failure leaves the original stream entry pending and schedules
+    one tracked background delivery after its backoff; the original is ACKed
+    only after the next attempt was XADDed.  A crash or cancellation before the
+    ACK therefore leaves the entry recoverable through the consumer PEL.
+
+    Delivery is at-least-once, not exactly-once: ACK/XADD failures and
+    XAUTOCLAIM after a long-running or stopped worker can duplicate execution,
+    so task functions must remain idempotent.  TASKS_VISIBILITY_TIMEOUT_MS
+    should exceed the longest normal execution and retry-backoff window of the
+    configured tasks; the default 60 seconds is not a universal bound.
+    """
 
     settings: Settings
     redis_manager: Any
@@ -226,6 +242,9 @@ class TaskWorker:
     consumer_name: str = field(default_factory=lambda: f"{socket.gethostname()}-{os.getpid()}")
     _running: bool = False
     _client_override: Any | None = None
+    _retry_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    _retry_message_ids: set[str] = field(default_factory=set)
+    _retry_keys: dict[asyncio.Task[None], str] = field(default_factory=dict)
 
     @property
     def _client(self) -> Any | None:
@@ -270,6 +289,10 @@ class TaskWorker:
         )
         try:
             while not stop_event.is_set():
+                # Recover idle PEL entries even when no normal traffic arrives.
+                await self._reclaim_pending(client, registry)
+                if stop_event.is_set():
+                    break
                 try:
                     batches = await client.xreadgroup(
                         self.settings.TASKS_GROUP,
@@ -290,10 +313,177 @@ class TaskWorker:
                     continue
                 for _stream, messages in batches:
                     for message_id, fields in messages:
-                        await self._handle(client, message_id, fields, registry)
+                        await self._handle_safely(client, message_id, fields, registry)
         finally:
             self._running = False
+            await self._cancel_retries()
             logger.info("task worker stopped", extra=log_extra(event="worker_stopped"))
+
+    async def _reclaim_pending(self, client: Any, registry: Mapping[str, TaskSpec]) -> None:
+        """Claim idle pending entries page by page and execute them normally."""
+
+        cursor = "0-0"
+        while True:
+            try:
+                result = await client.xautoclaim(
+                    self.settings.TASKS_STREAM,
+                    self.settings.TASKS_GROUP,
+                    self.consumer_name,
+                    self.settings.TASKS_VISIBILITY_TIMEOUT_MS,
+                    start_id=cursor,
+                    count=10,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Like a failed XREADGROUP, a transient reclaim error must not
+                # tear down the consumer; the next loop starts a fresh scan.
+                logger.warning("task worker xautoclaim failed: %s: %s", type(exc).__name__, exc)
+                return
+            if not result:
+                return
+            next_cursor = _message_key(result[0])
+            messages = result[1] if len(result) > 1 else []
+            for message_id, fields in messages or []:
+                if not fields:
+                    # The stream entry was deleted while its PEL reference
+                    # remained; there is no payload that can be executed.
+                    continue
+                if _message_key(message_id) in self._retry_message_ids:
+                    # This Worker still owns the delayed delivery and has not
+                    # ACKed the original.  Reclaiming it here would run it early.
+                    continue
+                await self._handle_safely(client, message_id, fields, registry)
+            if next_cursor in {"0-0", "0"} or next_cursor == cursor:
+                return
+            cursor = next_cursor
+
+    async def _handle_safely(
+        self,
+        client: Any,
+        message_id: Any,
+        fields: Mapping[str, Any],
+        registry: Mapping[str, TaskSpec],
+    ) -> None:
+        try:
+            await self._handle(client, message_id, fields, registry)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A failed ACK/XADD/dead-letter write leaves the original pending.
+            # Log it and keep consuming other entries instead of killing run().
+            logger.exception("task worker failed to process message %s", message_id)
+
+    def _retire_retry_task(self, task: asyncio.Task[None]) -> None:
+        self._retry_tasks.discard(task)
+        message_key = self._retry_keys.pop(task, None)
+        if message_key is not None and message_key not in self._retry_keys.values():
+            self._retry_message_ids.discard(message_key)
+
+    def _on_retry_done(self, task: asyncio.Task[None]) -> None:
+        self._retire_retry_task(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            # The delayed coroutine handles expected Redis errors itself; this
+            # is the final reaping point for anything unexpected (including a
+            # task cancelled before its first step).
+            with contextlib.suppress(Exception):
+                logger.error("scheduled task retry crashed: %s", exc)
+
+    def _schedule_retry(
+        self,
+        client: Any,
+        message_id: Any,
+        fields: dict[str, Any],
+        next_attempt: int,
+        delay: float,
+        snapshot: dict[str, str],
+        task_name: str,
+    ) -> None:
+        message_key = _message_key(message_id)
+        self._retry_message_ids.add(message_key)
+        task: asyncio.Task[None] = asyncio.create_task(
+            self._retry_later(
+                client,
+                message_id,
+                fields,
+                next_attempt,
+                delay,
+                snapshot,
+                task_name,
+            ),
+            name=f"task-retry:{task_name}:{message_key}",
+        )
+        self._retry_tasks.add(task)
+        self._retry_keys[task] = message_key
+        task.add_done_callback(self._on_retry_done)
+
+    async def _retry_later(
+        self,
+        client: Any,
+        message_id: Any,
+        fields: dict[str, Any],
+        next_attempt: int,
+        delay: float,
+        snapshot: dict[str, str],
+        task_name: str,
+    ) -> None:
+        with restored_context(snapshot):
+            try:
+                await asyncio.sleep(delay)
+                # Keep the original pending until the replacement attempt is
+                # safely in the stream.  A crash in between can duplicate work,
+                # but can never lose the retry.
+                await client.xadd(
+                    self.settings.TASKS_STREAM,
+                    {**fields, "attempt": str(next_attempt)},
+                    maxlen=100_000,
+                )
+                await client.xack(self.settings.TASKS_STREAM, self.settings.TASKS_GROUP, message_id)
+                logger.info(
+                    "task retry enqueued",
+                    extra=log_extra(
+                        event="task_retry_enqueued", task=task_name, attempt=next_attempt
+                    ),
+                )
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    logger.info(
+                        "scheduled task retry cancelled",
+                        extra=log_extra(
+                            event="task_retry_cancelled", task=task_name, attempt=next_attempt
+                        ),
+                    )
+                raise
+            except Exception:
+                # No ACK here: the original remains in the PEL for recovery.
+                with contextlib.suppress(Exception):
+                    logger.exception(
+                        "scheduled task retry failed; original message remains pending",
+                        extra=log_extra(
+                            event="task_retry_failed", task=task_name, attempt=next_attempt
+                        ),
+                    )
+
+    async def _wait_for_retries(self) -> None:
+        """Wait for currently scheduled deliveries and retire their tracking."""
+
+        while self._retry_tasks:
+            tasks = list(self._retry_tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for task in tasks:
+                self._retire_retry_task(task)
+
+    async def _cancel_retries(self) -> None:
+        tasks = list(self._retry_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in tasks:
+            self._retire_retry_task(task)
 
     async def _handle(
         self,
@@ -302,7 +492,7 @@ class TaskWorker:
         fields: Mapping[str, Any],
         registry: Mapping[str, TaskSpec],
     ) -> None:
-        decoded = {
+        decoded: dict[str, Any] = {
             (key.decode() if isinstance(key, bytes) else str(key)): (
                 value.decode() if isinstance(value, bytes) else value
             )
@@ -310,7 +500,7 @@ class TaskWorker:
         }
         name = decoded.get("name", "")
         attempt = int(decoded.get("attempt", "0") or 0)
-        snapshot = {
+        snapshot: dict[str, str] = {
             "trace_id": decoded.get("trace_id", ""),
             "request_id": decoded.get("request_id", ""),
             "user_id": "",
@@ -343,6 +533,7 @@ class TaskWorker:
                     {**decoded, "error": str(exc)[:500]},
                     maxlen=10_000,
                 )
+                await client.xack(self.settings.TASKS_STREAM, self.settings.TASKS_GROUP, message_id)
             else:
                 delay = min(60.0, spec.backoff_seconds * (2**attempt))
                 logger.warning(
@@ -351,13 +542,15 @@ class TaskWorker:
                         event="task_retry", task=name, attempt=next_attempt, delay=delay
                     ),
                 )
-                await asyncio.sleep(delay)
-                await client.xadd(
-                    self.settings.TASKS_STREAM,
-                    {**decoded, "attempt": str(next_attempt)},
-                    maxlen=100_000,
+                self._schedule_retry(
+                    client,
+                    message_id,
+                    decoded,
+                    next_attempt,
+                    delay,
+                    snapshot,
+                    name,
                 )
-            await client.xack(self.settings.TASKS_STREAM, self.settings.TASKS_GROUP, message_id)
 
 
 __all__ = [

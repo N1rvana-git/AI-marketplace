@@ -22,7 +22,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -88,10 +88,29 @@ def isoformat_utc(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat()
 
 
-def _key(thread_id: str, action: str, payload: dict[str, Any]) -> str:
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    digest = hashlib.sha256(f"{thread_id}\x00{action}\x00{blob}".encode()).hexdigest()[:40]
-    return f"approval:{thread_id}:{action}:{digest}"
+def _key(
+    *,
+    user_id: int,
+    thread_id: str,
+    action: str,
+    payload: dict[str, Any],
+) -> str:
+    """Return a stable, fixed-length storage key for a logical approval identity."""
+
+    payload_json = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    material = json.dumps(
+        [user_id, thread_id, action, payload_json],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return f"approval:v2:{digest}"
 
 
 async def request_approval(
@@ -114,7 +133,7 @@ async def request_approval(
     timeout or execution failure always produces a brand-new pending row.
     """
 
-    key = _key(thread_id, action, payload)
+    key = _key(user_id=user_id, thread_id=thread_id, action=action, payload=payload)
     existing = await _find_active_pending(
         session, thread_id=thread_id, user_id=user_id, action=action, payload=payload
     )
@@ -349,7 +368,8 @@ async def decide(
         .values(status=APPROVAL_APPROVED, resolved_order_id=result.order.id)
         .execution_options(synchronize_session=False)
     )
-    if write.rowcount != 1:
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    if cast(Any, write).rowcount != 1:
         # The row left ``executing`` while we were executing (the reconciler won
         # the race).  Discard the flushed order and the stock decrement together:
         # committing them would be an order nobody is allowed to accept.
@@ -401,7 +421,8 @@ async def expire_stale(session: AsyncSession, *, now: datetime | None = None) ->
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    count = int(result.rowcount or 0)
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    count = int(cast(Any, result).rowcount or 0)
     if count:
         logger.info("expired stale approvals", extra={"ctx_count": count})
     return count
@@ -575,7 +596,7 @@ async def _mark_pending_expired(session: AsyncSession, approval: AgentApproval) 
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    if result.rowcount != 1:
+    if cast(Any, result).rowcount != 1:
         logger.info(
             "pending approval changed before it could be expired",
             extra={"ctx_approval_id": approval.id},
@@ -634,7 +655,7 @@ async def _claim(
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return bool(result.rowcount == 1)
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def _cas_executing(session: AsyncSession, approval_id: int, values: dict[str, Any]) -> bool:
@@ -651,7 +672,7 @@ async def _cas_executing(session: AsyncSession, approval_id: int, values: dict[s
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return bool(result.rowcount == 1)
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def _set_status(

@@ -85,6 +85,132 @@ async def test_thread_lock_is_exclusive_and_reentrant_after_release() -> None:
         assert third
 
 
+class FakeRedisLockClient:
+    """In-memory Redis lock surface with injectable availability, no timing."""
+
+    def __init__(self) -> None:
+        self.active_client: FakeRedisLockClient | None = self
+        self.keys: dict[str, str] = {}
+        self.set_calls: list[tuple[str, str, bool, int | None]] = []
+        self.eval_calls: list[tuple[str, str, str, tuple[object, ...]]] = []
+        self.fail_set = False
+        self.fail_eval = False
+
+    async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+        self.set_calls.append((key, value, nx, ex))
+        if self.fail_set:
+            raise ConnectionError("redis set unavailable")
+        if nx and key in self.keys:
+            return False
+        self.keys[key] = value
+        return True
+
+    async def eval(self, script: str, _numkeys: int, key: str, owner: str, *args: object) -> int:
+        self.eval_calls.append((script, key, owner, args))
+        if self.fail_eval:
+            raise ConnectionError("redis eval unavailable")
+        if self.keys.get(key) != owner:
+            return 0
+        if not args:
+            self.keys.pop(key, None)
+        return 1
+
+
+@pytest.mark.asyncio
+async def test_thread_lock_fallback_is_exclusive_for_different_runs() -> None:
+    client = FakeRedisLockClient()
+    client.fail_set = True
+    manager = ThreadLockManager(redis_manager=client, ttl=30)
+
+    async with manager.hold("thread", "run-a") as first:
+        assert first is True
+        assert manager._local == {"thread": "run-a"}
+        # Redis is still failing, so run-b takes the fallback path and must not
+        # overwrite run-a's owner record.
+        assert await manager._acquire("thread", "run-b") is False
+        assert manager._local == {"thread": "run-a"}
+
+    assert manager._local == {}
+    assert client.eval_calls == []
+
+
+@pytest.mark.asyncio
+async def test_local_lock_release_follows_acquired_mode_after_redis_recovers() -> None:
+    client = FakeRedisLockClient()
+    client.fail_set = True
+    manager = ThreadLockManager(redis_manager=client, ttl=30)
+
+    async with manager.hold("thread", "run-a") as first:
+        assert first is True
+        assert manager._local == {"thread": "run-a"}
+        # The active client is callable again before release; the existing
+        # process-local lease must still be released locally.
+        client.fail_set = False
+        # Redis recovery must not let a second run overlap the local owner.
+        assert await manager._acquire("thread", "run-b") is False
+        assert manager._local == {"thread": "run-a"}
+        assert client.keys == {}
+
+    assert manager._local == {}
+    assert client.eval_calls == []
+
+    # A later degraded acquisition must not be blocked by a stale local owner.
+    client.active_client = None
+    async with manager.hold("thread", "run-b") as second:
+        assert second is True
+        assert manager._local == {"thread": "run-b"}
+    assert manager._local == {}
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_release_does_not_pollute_local_fallback() -> None:
+    client = FakeRedisLockClient()
+    manager = ThreadLockManager(redis_manager=client, ttl=30)
+
+    async with manager.hold("thread", "run-a") as first:
+        assert first is True
+        assert client.keys == {"chat:lock:thread": "run-a"}
+        assert manager._local == {}
+        client.active_client = None
+        client.fail_eval = True
+        # Even while Redis is gone, a fallback request cannot overlap the
+        # Redis-backed owner held by this same process.
+        assert await manager._acquire("thread", "run-b") is False
+        assert manager._local == {}
+
+    assert manager._local == {}
+    assert client.keys["chat:lock:thread"] == "run-a"
+    assert len(client.eval_calls) == 1
+    assert client.eval_calls[0][1:3] == ("chat:lock:thread", "run-a")
+
+    async with manager.hold("thread", "run-b") as second:
+        assert second is True
+        assert manager._local == {"thread": "run-b"}
+    assert manager._local == {}
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_keeps_nx_ttl_and_owner_checked_release() -> None:
+    client = FakeRedisLockClient()
+    owner = ThreadLockManager(redis_manager=client, ttl=17)
+    contender = ThreadLockManager(redis_manager=client, ttl=17)
+
+    async with owner.hold("thread", "run-a") as acquired:
+        assert acquired is True
+        assert client.set_calls == [("chat:lock:thread", "run-a", True, 17)]
+        assert await contender._acquire("thread", "run-b") is False
+        assert contender._local == {}
+        assert client.set_calls[-1] == ("chat:lock:thread", "run-b", True, 17)
+
+    assert client.keys == {}
+    assert len(client.eval_calls) == 1
+    unlock_script, key, unlock_owner, args = client.eval_calls[0]
+    assert "redis.call" in unlock_script
+    assert (key, unlock_owner, args) == ("chat:lock:thread", "run-a", ())
+    assert owner._local == {}
+    assert contender._local == {}
+
+
 def test_sse_frame_includes_id_and_event() -> None:
     frame = sse_frame("token", {"text": "你"}, event_id="12-0")
     assert frame.startswith("id: 12-0\nevent: token\ndata: ")

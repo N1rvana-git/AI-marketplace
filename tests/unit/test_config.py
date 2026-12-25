@@ -64,6 +64,9 @@ def test_development_gets_ephemeral_secret() -> None:
 
 
 def test_api_key_alias_is_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    # conftest also exports the misspelled API_KEy.  On case-sensitive platforms
+    # pydantic's case-insensitive field lookup can let that empty key shadow API_KEY.
+    monkeypatch.delenv("API_KEy", raising=False)
     monkeypatch.setenv("API_KEY", "legacy-key")
     settings = Settings(
         _env_file=None,

@@ -9,7 +9,7 @@ silently ignores.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -125,7 +125,8 @@ async def decrement_stock(session: AsyncSession, item_id: int, quantity: int = 1
         .execution_options(synchronize_session=False)
     )
     result = await session.execute(statement)
-    return bool(result.rowcount == 1)
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def set_embedding(session: AsyncSession, item_id: int, vector: list[float]) -> bool:
@@ -136,7 +137,8 @@ async def set_embedding(session: AsyncSession, item_id: int, vector: list[float]
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return bool(result.rowcount == 1)
+    # SQLAlchemy 2.1 no longer types rowcount on Result; DML still returns CursorResult.
+    return bool(cast(Any, result).rowcount == 1)
 
 
 async def search_by_text_embedding(

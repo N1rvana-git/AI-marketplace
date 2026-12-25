@@ -14,4 +14,4 @@ Dependency direction is one-way: modules -> core/shared, never the opposite.
 
 __all__ = ["__version__"]
 
-__version__ = "0.2.0"
+from src.app.__about__ import __version__
