@@ -26,10 +26,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
 
       - name: Ruff (lint)
         run: ruff check src/app tests
@@ -59,18 +57,38 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
       - name: Upgrade head
         run: alembic upgrade head
       - name: Downgrade base (rollback safety)
         run: alembic downgrade base
 
+  lockfiles:
+    name: Lockfiles and exports are in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pinned uv
+        run: python -m pip install uv==0.13.8
+
+      - name: Verify uv.lock matches pyproject.toml
+        run: uv lock --check
+
+      - name: Verify all locked exports match uv.lock
+        run: python scripts/export_locks.py --check
+
   # ------------------------------------------------------------------------- #
   # Security gate: static analysis of our own code + dependency CVEs.
-  # Runs on every PR; a medium/high finding or a known vulnerable dependency
-  # fails the build (this is the "shift-left" half of the H5-Security sprint).
+  # Runs on every PR; a medium/high finding or an actionable (fixable)
+  # dependency advisory fails the build (this is the "shift-left" half of the
+  # H5-Security sprint).
   # ------------------------------------------------------------------------- #
   security:
     name: Security scan (bandit + pip-audit)
@@ -84,10 +102,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
 
       - name: Bandit (medium/high static security scan)
         # -ll = report only severity >= MEDIUM. The whole application tree is
@@ -95,48 +111,78 @@ jobs:
         # payloads (hard-coded "passwords", fake tokens, ...).
         run: bandit -r src/app -ll -f txt
 
-      - name: pip-audit (dependency CVE gate on the production requirement set)
-        # Dependencies are range-pinned, not hash-locked, so the gate audits the
-        # **resolved production requirements** and keeps the full JSON report as
-        # an artifact. It fails only on findings that have a patched version
-        # available (i.e. something the PR can act on); advisories without a fix
-        # stay visible in the report without making every build red.
-        # Optional AI extras (torch/transformers) and the LangGraph line are
-        # audited by Dependabot and the dedicated langgraph upgrade issue, not
-        # here: their advisory lists are long and unrelated to this service's
-        # request path.
+      - name: pip-audit (dependency CVE gate on every locked runtime artifact)
+        # Audit the same hash-locked runtime exports that images install:
+        # base, INSTALL_AI=1 and INSTALL_LANGGRAPH=1. Range files are upgrade
+        # inputs, not audit targets. Each product gets its own JSON report so
+        # findings remain attributable. Only advisories with a patched version
+        # fail the gate; advisories without a fix remain in the reports (and
+        # are surfaced as warnings below) without making every build red.
         run: |
           set +e
-          pip-audit -r requirements.txt --desc --progress-spinner off \
-            --format json --output pip-audit.json
-          set -e
+          python -m pip_audit -r requirements.lock.txt --require-hashes --desc \
+            --progress-spinner off --format json --output pip-audit-base.json
+          echo "base pip-audit exit: $?"
+          python -m pip_audit -r requirements-ai.lock.txt --require-hashes --desc \
+            --progress-spinner off --format json --output pip-audit-ai.json
+          echo "ai pip-audit exit: $?"
+          python -m pip_audit -r requirements-langgraph.lock.txt --require-hashes --desc \
+            --progress-spinner off --format json --output pip-audit-langgraph.json
+          echo "langgraph pip-audit exit: $?"
           python - <<'PY'
           import json
           import sys
+          from pathlib import Path
 
-          with open("pip-audit.json", encoding="utf-8") as handle:
-              report = json.load(handle)
-          dependencies = report.get("dependencies", report)
-          actionable = [
-              (dep["name"], dep["version"], vuln["id"], vuln.get("fix_versions") or [])
-              for dep in dependencies
-              for vuln in dep.get("vulns", [])
-              if vuln.get("fix_versions")
-          ]
-          for name, version, vuln, fixes in actionable:
-              print(f"::error::{name}=={version} {vuln} -> fixed in {', '.join(fixes)}")
+          reports = {
+              "base": Path("pip-audit-base.json"),
+              "ai": Path("pip-audit-ai.json"),
+              "langgraph": Path("pip-audit-langgraph.json"),
+          }
+          actionable = {}
+          no_fix = set()
+          for artifact, path in reports.items():
+              try:
+                  report = json.loads(path.read_text(encoding="utf-8"))
+                  dependencies = report["dependencies"]
+                  if not isinstance(dependencies, list) or not dependencies:
+                      raise ValueError("report has no dependencies")
+              except (OSError, ValueError, KeyError, TypeError) as exc:
+                  print(f"::error::{artifact}: invalid or missing pip-audit report {path}: {exc}")
+                  sys.exit(1)
+              for dep in dependencies:
+                  for vuln in dep.get("vulns", []):
+                      key = (artifact, dep["name"], dep["version"], vuln["id"])
+                      fixes = vuln.get("fix_versions") or []
+                      if fixes:
+                          actionable.setdefault(key, set()).update(fixes)
+                      else:
+                          no_fix.add(key)
+          for artifact, name, version, vuln in sorted(no_fix):
+              print(f"::warning::{artifact}: {name}=={version} {vuln} has no fix version")
+          for (artifact, name, version, vuln), fixes in sorted(actionable.items()):
+              print(
+                  f"::error::{artifact}: {name}=={version} {vuln} "
+                  f"-> fixed in {', '.join(sorted(fixes))}"
+              )
           if actionable:
-              print(f"{len(actionable)} actionable dependency vulnerabilities")
+              print(
+                  f"{len(actionable)} actionable dependency advisory records "
+                  "across the locked runtime artifacts"
+              )
               sys.exit(1)
-          print("pip-audit: no actionable dependency vulnerabilities")
+          print("pip-audit: no actionable dependency vulnerabilities in locked runtime artifacts")
           PY
 
-      - name: Upload the pip-audit report
+      - name: Upload the pip-audit reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pip-audit-report
-          path: pip-audit.json
+          name: pip-audit-reports
+          path: |
+            pip-audit-base.json
+            pip-audit-ai.json
+            pip-audit-langgraph.json
           if-no-files-found: warn
 
   # ------------------------------------------------------------------------- #
@@ -197,10 +243,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
 
       - name: Alembic upgrade head (real PostgreSQL + pgvector)
         run: alembic upgrade head
@@ -238,7 +282,7 @@ jobs:
 
   image:
     name: Build and publish image
-    needs: [quality, migrations, security, integration-postgres]
+    needs: [quality, migrations, security, integration-postgres, lockfiles]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
