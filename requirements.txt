@@ -1,10 +1,13 @@
-# Runtime dependencies (compatible ranges, not a pip-freeze).
+# Runtime dependency ranges (human upgrade input; not a lockfile).
+# Keep these aligned with [project].dependencies in pyproject.toml.
 #
-# Install (recommended, resolves everything including tests/lint):
+# Reproducible local dev/CI install from the hash-locked export:
+#   pip install --require-hashes -r requirements-dev.lock.txt
+#
+# Compatible development entry (resolves ranges, not reproducible):
 #   pip install -r requirements-dev.txt
 #
-# Or with uv (writes uv.lock for reproducible builds):
-#   uv sync --extra ai
+# Images install the exports of uv.lock (base/AI/LangGraph runtime locks).
 #
 # Optional AI extras (Chinese-CLIP + Playwright) live in requirements-ai.txt so
 # the base API image stays small.

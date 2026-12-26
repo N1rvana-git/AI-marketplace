@@ -1,4 +1,10 @@
-# Development / CI dependencies.
+# Development dependency ranges (a human upgrade input, not a lockfile).
+# Keep these ranges aligned with the dev/langgraph extras in pyproject.toml.
+#
+# Reproducible local/CI installation comes from the hash-locked export:
+#   pip install --require-hashes -r requirements-dev.lock.txt
+#
+# This compatible range entry remains available for development tooling:
 #   pip install -r requirements-dev.txt
 
 -r requirements.txt
@@ -12,6 +18,7 @@ ruff>=0.6
 mypy>=1.10
 pre-commit>=3.7
 httpx>=0.26,<1.0
-# CI security gate (see .github/workflows/ci.yml: "Security scan").
+# CI also uses bandit and pip-audit from the dev lock. The security gate audits
+# the locked runtime exports (base/AI/LangGraph), never these range inputs.
 bandit>=1.7,<2.0
 pip-audit>=2.7,<3.0

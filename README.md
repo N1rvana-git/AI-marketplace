@@ -10,7 +10,7 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.109%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%20async-D71F00?logo=sqlalchemy&logoColor=white)](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
-[![Tests](https://img.shields.io/badge/tests-326%20passed%20%2F%204%20skipped-4C1?logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/tests-334%20passed%20%2F%204%20skipped-4C1?logo=pytest&logoColor=white)](tests/)
 [![Bandit](https://img.shields.io/badge/bandit-0%20medium%2Fhigh-2E8B57)](.github/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -39,12 +39,12 @@ FastAPI · SQLAlchemy 2.0 async · PostgreSQL/pgvector · Redis · LangGraph（�
 
 | 项目 | 实测结果 |
 | --- | --- |
-| 测试 | **326 passed / 4 skipped**（collected 330） |
-| 行覆盖率 | **84.39%**（CI 门禁 ≥ 80%） |
+| 测试 | **334 passed / 4 skipped**（collected 338） |
+| 行覆盖率 | **84.88%**（CI 门禁 ≥ 80%） |
 | 静态检查 | ruff lint / ruff format / mypy 全部通过 |
-| 安全扫描 | `bandit -r src/app -ll`：**0** 中高危（4 条 LOW 为误报/刻意实现） |
+| 安全扫描 | `bandit -r src/app -ll`：**0** 中高危（4 条 LOW 为误报/刻意实现）；三份锁定运行时导出均无带修复版本的 pip-audit advisory，无修复项仅告警并见[依赖与锁定](#1-安装依赖) |
 | 数据库迁移 | SQLite 上 `upgrade head` / `downgrade base` 双向通过；PostgreSQL 在 CI 中验证 |
-| CI | 质量、迁移、安全扫描、PostgreSQL + Redis 集成、镜像构建五个 job（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)） |
+| CI | 质量、迁移、锁文件同步、安全扫描、PostgreSQL + Redis 集成、镜像构建六个 job（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)） |
 
 > 数字为本机（Windows + Python 3.11）实测，随提交可能变化；以 CI 输出为准。
 
@@ -155,19 +155,44 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install -r requirements-dev.txt
+pip install --require-hashes -r requirements-dev.lock.txt
 ```
 
-或使用 `uv`：`uv sync`。可选依赖：
+`requirements-dev.lock.txt` 由 `uv.lock` 生成，包含基础依赖 + `dev` + `langgraph`
+（本地开发和 CI 使用；不含 AI/torch）。可选 AI 能力使用由同一份锁导出的
+`pip install --require-hashes -r requirements-ai.lock.txt`；Docker 镜像实际安装由
+`uv.lock` 导出的 `requirements.lock.txt` / `requirements-ai.lock.txt` /
+`requirements-langgraph.lock.txt`。
+
+`requirements.txt`、`requirements-dev.txt`、`requirements-ai.txt`、
+`requirements-langgraph.txt` 等不带 `.lock.` 的范围清单继续保留为人类升级输入与兼容开发入口
+（`pip install -r requirements-dev.txt` 仍可用，但会按版本范围重新解析，不是可复现安装）。
+CI 和本地可复现安装应使用锁定导出并启用 `--require-hashes`；范围和锁定导出都不是永久安全保证。
+
+依赖升级流程（不要手改导出里的版本或 hash）：
 
 ```bash
-pip install -r requirements-ai.txt          # 视觉模型 / 浏览器能力
-pip install -r requirements-langgraph.txt   # LangGraph 运行时 + PG checkpointer
+# 1. 先修改 pyproject.toml 的依赖/extras，并同步对应范围清单
+# 2. 用仓库兼容的 uv 0.13.8 更新并检查锁
+uv lock
+uv lock --check
+# 3. 重新生成四份导出，再只读校验
+python scripts/export_locks.py --write
+python scripts/export_locks.py --check
+# 4. 运行测试与静态检查；CI 的 lockfiles job 会重复执行 uv lock --check 与 export --check
 ```
 
-上述范围清单用于开发安装，按版本范围解析；Docker 镜像实际安装的是由 `uv.lock`
-导出的 `requirements.lock.txt` / `requirements-ai.lock.txt` / `requirements-langgraph.lock.txt`，
-并通过 `--require-hashes` 校验。
+Windows 下可用 `.\.venv\Scripts\uv.exe lock` / `.\.venv\Scripts\python.exe`。脚本用真实 uv
+从 `uv.lock` 统一导出基础、`ai`、`langgraph`、`dev + langgraph` 四份清单；
+`--check` 是默认模式，忽略 uv 自动生成的开头命令注释，其余正文有任何漂移即返回非零且不写文件。
+
+> **当前依赖安全状态（2026-12-26 实测，不是永久结论）：** 可选 LangGraph 栈已锁到互相兼容的稳定修复系列：
+> `langgraph==1.2.25`、`langchain-core==1.4.9`、`langchain-openai==1.1.16`、
+> `langgraph-checkpoint==4.4.2`、`langgraph-checkpoint-postgres==3.1.3`、`langgraph-sdk==0.4.17`；
+> `psycopg==3.3.9` / `psycopg-pool==3.3.3` 保持。三份锁定运行时导出均无带 `fix_versions` 的可操作项：
+> 基础导出无已知漏洞；AI 仅 `pillow==13.0.0` 的 `CVE-2026-137940` 无修复；
+> LangGraph 仅 `orjson==3.13.0` 的 `PYSEC-2026-4403/4404/4405/4406` 无修复。无修复项继续只告警并保留报告，
+> 现有门禁、忽略列表与审计对象均未放宽（见[质量与安全](#质量与安全)）。
 
 ### 2. 配置环境变量
 
@@ -243,7 +268,7 @@ Compose 包含 PostgreSQL、Redis、迁移服务、API 与 worker。生产环境
 ## 质量与安全
 
 ```bash
-pytest                       # 326 passed / 4 skipped
+pytest                       # 334 passed / 4 skipped（本机；默认不接外部 PG/Redis，uv 在 PATH）
 pytest --cov                 # 覆盖率门禁 80%
 ruff check src/app tests
 ruff format --check src/app tests
@@ -254,23 +279,44 @@ bandit -r src/app -ll
 本机实测：
 
 ```text
-326 passed, 4 skipped
-TOTAL coverage: 84.39% (Required 80.0% reached)
+334 passed, 4 skipped
+TOTAL coverage: 84.88% (Required 80.0% reached)
 ruff check: All checks passed!
-ruff format --check: 129 files already formatted
+ruff format --check: 130 files already formatted
 mypy: Success: no issues found in 82 source files
 bandit -ll: No issues identified (Medium 0 / High 0)
 ```
 
-CI 中的五个 job：
+CI 中的六个 job：
 
 | Job | 内容 |
 | --- | --- |
 | quality | ruff lint / format、mypy、pytest + 覆盖率 80% |
 | migrations | SQLite 上 `upgrade head` + `downgrade base` |
-| security | `bandit -r src/app -ll` + `pip-audit`（生产依赖可操作项门禁，报告作为 artifact） |
+| lockfiles | 固定 `uv==0.13.8`，执行 `uv lock --check` 与 `python scripts/export_locks.py --check`，不跑产品测试 |
+| security | `bandit -r src/app -ll` + 分别对基础、AI、LangGraph 三份**锁定运行时导出**执行 `pip-audit --require-hashes`；可操作项失败，无修复项只告警留报告 |
 | integration-postgres | `pgvector/pgvector:pg16` + `redis:7-alpine`，`alembic upgrade head` 后运行 `test_langgraph_pg.py`（真实 PG checkpointer）、`test_approval_key_pg.py`（真实 PostgreSQL）与 `test_task_worker_redis.py`（专用真实 Redis DB）；`tests/chaos/`、`tests/security/` 及其余默认 app 夹具仍由 conftest 固定为内存 SQLite / 无 Redis 降级 |
-| image | push 时在前面四个 job 成功后构建并推送 GHCR 镜像 |
+| image | 仅 push 时运行；必须在 quality / migrations / security / integration-postgres / lockfiles 五个前置 job 全部成功后，才构建并推送 GHCR 镜像 |
+
+PR 应运行 quality、migrations、security、integration-postgres、lockfiles；`image` 在 PR 阶段仍按原语义跳过，只在 push 且五个前置 job 全部成功后运行。镜像输入来自锁定运行时导出，范围文件不作为 CI 安装或审计目标。
+
+**LangGraph 主版本升级与依赖安全状态（2026-12-26 实测，不是永久结论）：** Phase 7 将旧 0.3
+栈升级到互相兼容的稳定修复系列：`langgraph==1.2.25`、`langchain-core==1.4.9`、
+`langchain-openai==1.1.16`、`langgraph-checkpoint==4.4.2`、
+`langgraph-checkpoint-postgres==3.1.3`、`langgraph-sdk==0.4.17`（新增传递依赖
+`langchain-protocol==0.0.22`、`meteorjson==3.13.0`；旧六个包的 12 条可操作 advisory 已不再命中）。
+`requirements.lock.txt` 与 `requirements-ai.lock.txt` 正文未变，`requirements-langgraph.lock.txt`
+与 `requirements-dev.lock.txt` 已从新 `uv.lock` 重新导出。三份运行时锁的 pip-audit 原始退出码仍为
+`base=0 / AI=1 / LangGraph=1`，后两者仅因无修复项；按未修改的 CI 门禁口径，带 `fix_versions` 的
+actionable 记录为 **0**，仅余下列 warning，原始 JSON 与门禁结论在本地 Phase 7 证据中：
+
+- AI：`pillow==13.0.0`，`CVE-2026-137940`（无修复版本）；
+- LangGraph：`orjson==3.13.0`，`PYSEC-2026-4403`、`PYSEC-2026-4404`、`PYSEC-2026-4405`、`PYSEC-2026-4406`（无修复版本）。
+
+可操作项清零只代表本次查询时点，不是“永远无漏洞”的保证。本次升级未调用真实 LLM API；升级后的
+`ChatOpenAI` 仅在离线环境验证了构造、配置保留与工具绑定。checkpointer 经隔离 PostgreSQL 16
+实测：双方迁移列表均为 v0–v9，旧锁进程写入的带消息 pending interrupt 可由新锁进程读取并 resume；
+上线前仍应备份并用真实历史 checkpoint 灰度，未声称穷尽所有旧数据形状。
 
 仓库还附带 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)，按 Tier 1/2/3 标注风险等级，
 要求并发幂等、IDOR/PII、迁移回滚与测试反作弊（`git diff -- tests/`）逐项确认。

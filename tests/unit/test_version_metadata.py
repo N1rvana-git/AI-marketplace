@@ -19,7 +19,7 @@ def _load_pyproject() -> dict[str, Any]:
 
 def test_version_matches_about_and_expected_release() -> None:
     assert __version__ == __about__.__version__
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.5.0"
 
 
 def test_settings_default_version_matches_about() -> None:
